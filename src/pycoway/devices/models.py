@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from .capabilities import DeviceCapabilities, capabilities_for
+
 
 @dataclass(slots=True)
 class DeviceAttributes:
@@ -49,6 +51,7 @@ class PurifierData:
     """Dataclass for Purifier Data"""
 
     purifiers: dict[str, CowayPurifier]
+    failed_device_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, kw_only=True)
@@ -82,3 +85,8 @@ class CowayPurifier:
     pre_filter_change_frequency: int | None
     smart_mode_sensitivity: int | None
     filters: list[FilterInfo] | None
+
+    @property
+    def capabilities(self) -> DeviceCapabilities:
+        """Return the model profile even when live readings are missing."""
+        return capabilities_for(self.device_attr)

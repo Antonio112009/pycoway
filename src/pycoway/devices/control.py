@@ -32,7 +32,9 @@ class CowayControlClient(CowayDataClient):
         """
 
         if isinstance(response, dict):
-            header = response.get("header", {})
+            if "error" in response:
+                raise CowayError(f"Coway rejected {command_name} command")
+            header = response.get("header") or {}
             if "error_code" in header:
                 raise CowayError(
                     f"Failed to execute {command_name} command. "
@@ -58,7 +60,7 @@ class CowayControlClient(CowayDataClient):
         """Send a control command and validate the response."""
 
         response = await self.async_control_purifier(device_attr, command, value)
-        LOGGER.debug("%s - %s command sent. Response: %s", device_attr.name, command_name, response)
+        LOGGER.debug("Sent %s command", command_name)
         self._validate_control_response(response, command_name)
 
     async def async_set_power(self, device_attr: DeviceAttributes, is_on: bool) -> None:
@@ -173,8 +175,8 @@ class CowayControlClient(CowayDataClient):
         response = await self._with_token_recovery(
             lambda: self._post_prefilter(device_attr, PREFILTER_CYCLE[value])
         )
-        LOGGER.debug("%s - Prefilter command sent. Response: %s", device_attr.name, response)
         self._validate_control_response(response, "prefilter")
+        self._filters.pop((str(device_attr.place_id), str(device_attr.device_id)), None)
 
     async def _post_prefilter(
         self, device_attr: DeviceAttributes, cycle: str

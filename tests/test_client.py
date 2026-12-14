@@ -13,7 +13,7 @@ from pycoway.exceptions import AuthError, CowayError
 
 class _MockPostContext:
     async def __aenter__(self):
-        return object()
+        return MagicMock(status=200)
 
     async def __aexit__(self, *args):
         return None
@@ -80,8 +80,8 @@ class TestCowayClient:
         finally:
             await client.close()
 
-        assert "place p2 also failed" in caplog.text
-        assert "boom-p2" in caplog.text
+        assert "place 2 also failed" in caplog.text
+        assert "boom-p2" not in caplog.text
 
 
 class TestGetAuthCode:

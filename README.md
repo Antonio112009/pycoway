@@ -22,7 +22,7 @@
 
 ## Requirements
 
-- Python 3.14 or newer, the version the current Home Assistant release runs on
+- Python 3.14 or 3.15 (both tested in CI)
 - A Coway IoCare account with at least one registered purifier
 
 ## Installation
@@ -298,3 +298,31 @@ src/pycoway/
 ## License
 
 [MIT](LICENSE), originally authored by [RobertD502](https://github.com/RobertD502)
+
+## Device interface
+
+Use the collection to query one purifier without polling every room.
+
+    async with CowayClient(username, password, timezone="UTC") as client:
+        for device in await client.devices.list():
+            if device.name == "Office":
+                state = await device.refresh()
+                print(state.particulate_matter_2_5)
+                if "eco" in device.capabilities.modes:
+                    await device.set_mode("eco")
+
+## Partial updates and token providers
+
+Each polling result exposes failed_device_ids for unavailable devices. A missing
+reading is unknown. A failed account or a poll with no usable devices raises an
+exception. Filter details are cached per purifier for up to ten minutes, so
+a physical reset can take that long to appear. Use purifier.capabilities to
+inspect model-specific modes and lighting before issuing commands.
+
+Hosts managing their own token lifecycle can use
+CowayClient.from_token_provider(get_valid_token, session=session, timezone="UTC").
+Pass an async callable returning a current bearer token. This adapter does
+not register an application or grant access. Coway device authorization is
+pending provider documentation. Password login remains available.
+
+Do not share raw login responses, URLs, account data or device identifiers.

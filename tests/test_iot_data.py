@@ -374,9 +374,9 @@ class TestAsyncGetPurifiersData:
         ):
             await client.async_get_purifiers_data()
 
-        assert "purifier Office also failed" in caplog.text
-        assert "boom-SER2" in caplog.text
-        assert "purifier Bedroom" in caplog.text  # named as the error that was raised
+        assert "purifier 2 also failed" in caplog.text
+        assert "boom-SER2" not in caplog.text
+        assert "purifier 1" in caplog.text  # named as the error that was raised
 
     async def test_html_failure_does_not_fail_device(self):
         client = self._client()
@@ -400,3 +400,42 @@ class TestAsyncGetPurifiersData:
         assert set(data.purifiers) == {"SER1"}
         client._get_purifier_html.assert_awaited_once_with(None, "SER1", "", "p1")
         client.async_fetch_filter_status.assert_awaited_once_with("p1", "SER1", "SER1")
+
+    async def test_isolate_control_failure(self):
+        client = self._client()
+        client.async_get_iot_device_control.side_effect = [
+            CowayError("offline"),
+            {"controlStatus": {"0001": 1}},
+        ]
+        data = await client.async_get_purifiers_data()
+        assert set(data.purifiers) == {"SER2"}
+        assert data.failed_device_ids == ("SER1",)
+
+    async def test_fallback_filter_from_json(self):
+        client = self._client()
+        client.async_get_iot_air_home.return_value = {
+            "filterList": [{"filterName": "Max2", "filterPer": "61"}]
+        }
+        client.async_fetch_filter_status.side_effect = [CowayError("timeout"), []]
+        data = await client.async_get_purifiers_data()
+        assert [p.max2_pct for p in data.purifiers.values()] == [61, 61]
+
+    async def test_supplies_cache(self, monkeypatch):
+        client = self._client()
+        client.async_fetch_filter_status.return_value = [{"supplyNm": "Max2", "filterRemain": 0}]
+        monkeypatch.setattr("pycoway.devices.data.monotonic", lambda: 100)
+        await client.async_get_purifiers_data()
+        data = await client.async_get_purifiers_data()
+        assert data.purifiers["SER2"].max2_pct == 0
+        assert client.async_fetch_filter_status.await_count == 2
+        monkeypatch.setattr("pycoway.devices.data.monotonic", lambda: 701)
+        await client.async_get_purifiers_data()
+        assert client.async_fetch_filter_status.await_count == 4
+
+    async def test_global_failure_is_not_swallowed(self):
+        from pycoway import RateLimited
+
+        client = self._client()
+        client.async_fetch_filter_status.side_effect = [RateLimited(), []]
+        with pytest.raises(RateLimited):
+            await client.async_get_purifiers_data()

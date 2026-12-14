@@ -1,10 +1,9 @@
 """Data-fetching layer for Coway IoCare purifiers."""
 
 import asyncio
-import json
 import logging
-from dataclasses import asdict
 from datetime import UTC, datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from pycoway.account.maintenance import CowayMaintenanceClient
@@ -28,16 +27,20 @@ from pycoway.exceptions import (
     AuthError,
     CowayError,
     NoPurifiers,
+    PasswordExpired,
+    RateLimited,
     ServerMaintenance,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Sequence
 
     from aiohttp import ClientSession
 
 LOGGER = logging.getLogger(__name__)
 
+ACCOUNT_ERRORS = (AuthError, PasswordExpired, RateLimited, ServerMaintenance)
+FILTER_CACHE_SECONDS = 600
 IOT_DEVICES_CACHE_INTERVAL = 3600  # seconds — discovery fields rarely change
 
 
@@ -61,7 +64,10 @@ def _unwrap_results[T](results: Sequence[T | BaseException], labels: Sequence[st
         first_label, first_exc = failures[0]
         for label, exc in failures[1:]:
             LOGGER.warning(
-                "%s also failed; only the error for %s is raised: %r", label, first_label, exc
+                "%s also failed (%s); raising the error for %s",
+                label,
+                type(exc).__name__,
+                first_label,
             )
         raise first_exc
     return values
@@ -87,6 +93,7 @@ class CowayDataClient(CowayMaintenanceClient):
             skip_password_change=skip_password_change,
             timezone=timezone,
         )
+        self._filters: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
         self._iot_devices_by_barcode: dict[str, dict[str, Any]] | None = None
         self._iot_devices_cached_at: datetime | None = None
 
@@ -96,7 +103,6 @@ class CowayDataClient(CowayMaintenanceClient):
         """Fetch the purifiers registered at a single place."""
 
         url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/{place['placeId']}/devices"
-        LOGGER.debug("Fetching devices. URL: %s", url)
 
         response = await self._get_endpoint(url, headers, params)
         if "error" in response:
@@ -107,11 +113,6 @@ class CowayDataClient(CowayMaintenanceClient):
 
         devices = response.get("data", {}).get("content")
         if not devices:
-            LOGGER.debug(
-                "No devices at Place ID: %s, Place Name: %s",
-                place.get("placeId"),
-                place.get("placeName"),
-            )
             return []
         return [d for d in devices if d.get("categoryName") == CATEGORY_NAME]
 
@@ -127,12 +128,6 @@ class CowayDataClient(CowayMaintenanceClient):
 
         places = []
         for place in self.places or []:
-            LOGGER.debug(
-                "Checking place. Place ID: %s, Place Name: %s, Device Count: %s",
-                place.get("placeId"),
-                place.get("placeName"),
-                place.get("deviceCnt"),
-            )
             if place.get("deviceCnt"):
                 places.append(place)
 
@@ -149,7 +144,7 @@ class CowayDataClient(CowayMaintenanceClient):
                 return_exceptions=True,
             )
 
-        labels = [f"place {place.get('placeId')}" for place in places]
+        labels = [f"place {n}" for n in range(1, len(places) + 1)]
         purifiers: list[dict[str, Any]] = []
         for devices in _unwrap_results(results, labels):
             purifiers.extend(devices)
@@ -160,13 +155,11 @@ class CowayDataClient(CowayMaintenanceClient):
 
         return await self._with_token_recovery(self._get_purifiers_data)
 
-    async def _get_purifiers_data(self) -> PurifierData:
-        """Fetch every purifier; see ``async_get_purifiers_data``."""
+    async def _discover(self) -> list[dict[str, Any]]:
+        """Enrich inventory once for both the batch and device interfaces."""
 
         LOGGER.debug("Getting purifiers data")
         purifiers = await self.async_get_purifiers()
-        if LOGGER.isEnabledFor(logging.DEBUG):
-            LOGGER.debug("Purifiers found: %s", json.dumps(purifiers, indent=4))
         if not purifiers:
             raise NoPurifiers(
                 "No purifiers found for any IoCare+ places associated with the account."
@@ -193,15 +186,20 @@ class CowayDataClient(CowayMaintenanceClient):
                 if (key not in dev or dev[key] is None) and key in iot_dev:
                     dev[key] = iot_dev[key]
 
+        return purifiers
+
+    async def _get_purifiers_data(self) -> PurifierData:
+        """Poll all devices in one account snapshot."""
+        purifiers = await self._discover()
         # The notice is informational: a failure to fetch or parse it must
         # not fail the purifier update. Token and maintenance errors still
         # propagate, since every other request would hit them too.
         try:
             await self.async_server_maintenance_notice()
-        except AuthError, ServerMaintenance:
+        except ACCOUNT_ERRORS:
             raise
-        except CowayError as exc:
-            LOGGER.warning("Could not fetch the Coway maintenance notice: %s", exc)
+        except CowayError:
+            LOGGER.warning("Could not fetch the Coway maintenance notice")
 
         # All per-device fetches are independent, so build every purifier
         # concurrently. Token checks are serialised by the auth lock, so a
@@ -210,30 +208,51 @@ class CowayDataClient(CowayMaintenanceClient):
             *(self._build_purifier_from_device(dev) for dev in purifiers),
             return_exceptions=True,
         )
-        labels = [
-            f"purifier {dev.get('dvcNick') or dev.get('deviceSerial') or dev.get('barcode')}"
-            for dev in purifiers
-        ]
-
+        # A local failure should only mark that purifier unavailable. Auth,
+        # maintenance, cancellation and unexpected exceptions affect the batch.
         device_data: dict[str, CowayPurifier] = {}
-        for purifier in _unwrap_results(results, labels):
-            # _build_purifier_from_device rejects devices without an id.
-            if purifier.device_attr.device_id is not None:
-                device_data[purifier.device_attr.device_id] = purifier
+        failed: list[str] = []
+        for dev, result in zip(purifiers, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, CowayError) or isinstance(result, ACCOUNT_ERRORS):
+                    raise result
+                serial = dev.get("deviceSerial") or dev.get("barcode")
+                if not serial:
+                    raise result
+                failed.append(serial)
+            elif result.device_attr.device_id:
+                device_data[result.device_attr.device_id] = result
+        if not device_data:
+            _unwrap_results(results, [f"purifier {n}" for n in range(1, len(results) + 1)])
+            raise NoPurifiers("No identified purifiers returned")
+        if failed:
+            LOGGER.warning("Could not update %d purifier(s)", len(failed))
+        return PurifierData(purifiers=device_data, failed_device_ids=tuple(failed))
 
-        all_purifiers = PurifierData(purifiers=device_data)
-        if LOGGER.isEnabledFor(logging.DEBUG):
-            LOGGER.debug(
-                "Final PurifierData: %s",
-                json.dumps(asdict(all_purifiers), indent=4),
-            )
-        return all_purifiers
+    async def _optional[T](self, request: Awaitable[T], fallback: T) -> T:
+        """Isolate an unavailable supplemental endpoint from core device status."""
+        try:
+            return await request
+        except ACCOUNT_ERRORS:
+            raise
+        except CowayError:
+            LOGGER.debug("Optional purifier data unavailable")
+            return fallback
+
+    async def _filter_snapshot(self, place: str, serial: str, name: str) -> list[dict[str, Any]]:
+        key = (place, serial)
+        cached = self._filters.get(key)
+        if cached and monotonic() - cached[0] < FILTER_CACHE_SECONDS:
+            return cached[1]
+        rows = await self.async_fetch_filter_status(place, serial, name)
+        if rows:
+            self._filters[key] = (monotonic(), rows)
+        return rows
 
     async def _build_purifier_from_device(self, dev: dict[str, Any]) -> CowayPurifier:
         """Fetch all data sources for one device concurrently and build it."""
 
         nick = dev.get("dvcNick")
-        LOGGER.debug("Building CowayPurifier for %s", nick)
 
         # Build a lightweight DeviceAttributes for the IoT API calls.
         attr = self._build_device_attr(dev)
@@ -245,12 +264,27 @@ class CowayDataClient(CowayMaintenanceClient):
 
         # IoT JSON API (status + air quality), HTML scrape (MCU/lux), and
         # legacy filter data are independent — fetch them in parallel.
-        control_data, air_data, supplements, filter_info = await asyncio.gather(
+        # Drain all requests before token recovery so no stale work remains
+        # in flight when the next attempt starts.
+        results = await asyncio.gather(
             self.async_get_iot_device_control(attr),
-            self.async_get_iot_air_home(attr),
+            self._optional(self.async_get_iot_air_home(attr), {}),
             self._fetch_html_supplements(nick, serial, model_code, place_id),
-            self.async_fetch_filter_status(place_id, serial, nick or serial),
+            self._optional(self._filter_snapshot(place_id, serial, nick or serial), []),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, ACCOUNT_ERRORS):
+                raise result
+        control_data, air_data, supplements, filter_info = results
+        if isinstance(control_data, BaseException):
+            raise control_data
+        if isinstance(air_data, BaseException):
+            raise air_data
+        if isinstance(supplements, BaseException):
+            raise supplements
+        if isinstance(filter_info, BaseException):
+            raise filter_info
 
         parsed_info = extract_iot_parsed_info(control_data, air_data, {})
         if supplements:
@@ -259,11 +293,12 @@ class CowayDataClient(CowayMaintenanceClient):
             if supplements["lux"] is not None:
                 parsed_info["sensor_info"][SensorCode.LUX] = supplements["lux"]
 
-        parsed_info["filter_info"] = build_filter_dict(filter_info)
-        LOGGER.debug("%s filter dict: %s", nick, parsed_info["filter_info"])
-
+        # Supplies can be empty or incomplete. Preserve valid air/home readings.
+        for key, details in build_filter_dict(filter_info).items():
+            parsed_info["filter_info"].setdefault(key, {}).update(
+                {k: v for k, v in details.items() if v is not None}
+            )
         purifier = build_purifier(attr, parsed_info, raw_filters=filter_info)
-        LOGGER.debug("Finished CowayPurifier for %s", nick)
         return purifier
 
     async def _fetch_html_supplements(
@@ -276,12 +311,15 @@ class CowayDataClient(CowayMaintenanceClient):
         ``CowayConnectionError``, which is a ``CowayError``.
         """
 
+        if self._token_provider is not None:
+            return None
         try:
-            LOGGER.debug("Fetching HTML page for %s", nick)
             html = await self._get_purifier_html(nick, serial, model_code, place_id)
             purifier_info = parse_purifier_html(html, nick or serial)
+        except ACCOUNT_ERRORS:
+            raise
         except CowayError:
-            LOGGER.exception("HTML supplement fetch failed for %s, skipping MCU/lux", nick)
+            LOGGER.debug("HTML supplement unavailable, skipping MCU/lux")
             return None
         if purifier_info is None:
             return None
@@ -294,7 +332,8 @@ class CowayDataClient(CowayMaintenanceClient):
 
         await self._check_token()
 
-        url = f"{Endpoint.SECONDARY_BASE}{Endpoint.PLACES}/{place_id}/devices/{serial}/supplies"
+        base = Endpoint.BASE_URI if self._token_provider is not None else Endpoint.SECONDARY_BASE
+        url = f"{base}{Endpoint.PLACES}/{place_id}/devices/{serial}/supplies"
         headers = {
             "region": "NUS",
             "accept": "application/json, text/plain, */*",
@@ -304,17 +343,26 @@ class CowayDataClient(CowayMaintenanceClient):
         }
         params = {
             "membershipYn": "N",
-            "membershipType": "",
             "langCd": Header.ACCEPT_LANG,
         }
 
+        if self._token_provider is None:
+            params["membershipType"] = ""
         response = await self._get_endpoint(url, headers, params)
         if "error" in response:
             raise CowayError(
                 f"Failed to get filter status for purifier {name}: {response['error']}"
             )
-        supplies: list[dict[str, Any]] = response.get("data", {}).get("suppliesList", [])
-        return supplies
+        payload = response.get("data")
+        supplies = payload.get("suppliesList") if isinstance(payload, dict) else None
+        if not isinstance(supplies, list):
+            return []
+        return [
+            row
+            for row in supplies
+            if isinstance(row, dict)
+            and row.get("filterRemainStatus") not in ("NONE", "UNAVAILABLE")
+        ]
 
     async def _get_iot_devices_by_barcode(self) -> dict[str, dict[str, Any]]:
         """Return the IoT device list keyed by barcode, cached for an hour.
@@ -334,7 +382,7 @@ class CowayDataClient(CowayMaintenanceClient):
             LOGGER.debug("IoT user-devices cache is fresh. Skipping fetch.")
             return self._iot_devices_by_barcode
 
-        iot_devices = await self.async_get_iot_user_devices()
+        iot_devices = await self._optional(self.async_get_iot_user_devices(), [])
         by_barcode = {d["barcode"]: d for d in iot_devices if "barcode" in d}
         if by_barcode:
             self._iot_devices_by_barcode = by_barcode
@@ -350,7 +398,7 @@ class CowayDataClient(CowayMaintenanceClient):
         params = {"pageIndex": "0", "pageSize": "100"}
         response = await self._get_iot_endpoint(url, params, trcode=TrCode.USER_DEVICES)
         if "error" in response:
-            LOGGER.debug("IoT user-devices failed: %s", response["error"])
+            LOGGER.debug("IoT user-devices unavailable")
             return []
         devices: list[dict[str, Any]] = response.get("data", {}).get("deviceInfos", [])
         return devices
