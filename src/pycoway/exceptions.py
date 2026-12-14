@@ -38,6 +38,12 @@ class ServerMaintenance(CowayError):
 class RateLimited(CowayError):
     """Coway API indicating account has been rate-limited."""
 
+    def __init__(
+        self, message: str = "Coway rate limit reached", *, retry_after: int | None = None
+    ):
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class NoPlaces(CowayError):
     """Coway API indicating account has no places defined."""

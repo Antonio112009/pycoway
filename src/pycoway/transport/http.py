@@ -1,5 +1,6 @@
 """HTTP base client for Coway IoCare API."""
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from pycoway.exceptions import (
     AuthError,
     CowayConnectionError,
     CowayError,
+    RateLimited,
     ServerMaintenance,
     TokenRejected,
 )
@@ -40,6 +42,7 @@ class CowayHttpClient:
         timeout: int = TIMEOUT,
         timezone: str | None = None,
     ) -> None:
+        self._slots = asyncio.Semaphore(8)
         self._session: ClientSession | None = session
         self._owns_session: bool = session is None
         self.timeout: ClientTimeout = ClientTimeout(total=timeout)
@@ -91,12 +94,19 @@ class CowayHttpClient:
         session = self._ensure_session()
         requester = session.get if method == "get" else session.post
         try:
-            async with requester(url, timeout=self.timeout, **kwargs) as resp:
+            async with self._slots, requester(url, timeout=self.timeout, **kwargs) as resp:
+                if resp.status == 429:
+                    delay = resp.headers.get("Retry-After", "").strip()
+                    seconds = (
+                        min(int(delay), 86400) if delay.isdecimal() and len(delay) <= 9 else None
+                    )
+                    raise RateLimited(retry_after=seconds)
                 yield resp
         except (ClientError, TimeoutError) as exc:
-            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            # HTTP exceptions may include the full password form URL.
+            detail = type(exc).__name__
             raise CowayConnectionError(
-                f"Connection error during {method.upper()} {url}: {detail}"
+                f"Connection error during {method.upper()} request: {detail}"
             ) from exc
 
     async def _post_endpoint(self, data: dict[str, str]) -> dict[str, Any]:
@@ -185,7 +195,6 @@ class CowayHttpClient:
             "weightUnit": "oz",
             "gravityUnit": "lb",
         }
-        LOGGER.debug("Fetching purifier HTML page at %s", url)
         async with self._request("get", url, headers=headers, params=params) as resp:
             return await resp.text()
 
@@ -194,11 +203,10 @@ class CowayHttpClient:
         """Parse a JSON API response, handling errors and maintenance."""
 
         if resp.status != 200:
-            error = await resp.text()
             try:
                 error_json = await resp.json()
             except (ValueError, ContentTypeError) as exc:
-                raise CowayError(f"Could not return json: {error}") from exc
+                raise CowayError(f"Could not return json (HTTP {resp.status})") from exc
 
             if not isinstance(error_json, dict) or "error" in error_json:
                 return {"error": error_json}
@@ -215,7 +223,7 @@ class CowayHttpClient:
         if not isinstance(response, dict):
             raise CowayError(f"Coway API returned unexpected JSON: {response!r}")
 
-        if "data" in response and "maintainInfos" in response["data"]:
+        if isinstance(response.get("data"), dict) and "maintainInfos" in response["data"]:
             raise ServerMaintenance("Coway Servers are undergoing maintenance.")
 
         # Sometimes an unauthorized message comes back with a 200 status.
@@ -225,6 +233,11 @@ class CowayHttpClient:
             if message == ErrorMessages.INVALID_REFRESH_TOKEN:
                 raise AuthError(f"Coway Auth error: Coway IoCare authentication failed: {message}")
             raise CowayError(f"Coway error message: {message}")
+        code = response.get("code")
+        if code == "M1000":
+            raise ServerMaintenance("Coway servers are undergoing maintenance")
+        if code is not None and code != "S1000":
+            raise CowayError(f"Coway rejected the request (code {code})")
         return response
 
     @staticmethod
@@ -244,7 +257,7 @@ class CowayHttpClient:
         if not isinstance(response, dict):
             return await resp.text()
 
-        if "data" in response and "maintainInfos" in response["data"]:
+        if isinstance(response.get("data"), dict) and "maintainInfos" in response["data"]:
             raise ServerMaintenance("Coway Servers are undergoing maintenance.")
 
         return response
