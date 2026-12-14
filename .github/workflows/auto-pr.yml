@@ -95,11 +95,11 @@ jobs:
           bodies=$(git log origin/main..origin/development --no-merges --format='%b')
 
           label="patch"
-          if printf '%s\n' "$subjects" | grep -qE '^feat(\([^)]*\))?:'; then
+          if grep -qE '^feat(\([^)]*\))?:' <<< "$subjects"; then
             label="minor"
           fi
-          if printf '%s\n' "$subjects" | grep -qE '^[a-z]+(\([^)]*\))?!:' ||
-             printf '%s\n' "$bodies" | grep -q 'BREAKING CHANGE'; then
+          if grep -qE '^[a-z]+(\([^)]*\))?!:' <<< "$subjects" ||
+             grep -q 'BREAKING CHANGE' <<< "$bodies"; then
             label="major"
           fi
 
@@ -132,11 +132,11 @@ jobs:
             # Apply the suggested label, but never override a human choice:
             # leave no-release alone and never downgrade a version label.
             labels=$(gh pr view "$existing_pr" --json labels --jq '.labels[].name')
-            if printf '%s\n' "$labels" | grep -qx 'no-release'; then
+            if grep -qx 'no-release' <<< "$labels"; then
               echo "PR is labeled no-release; leaving labels untouched."
               exit 0
             fi
-            current=$(printf '%s\n' "$labels" | grep -m 1 -xE 'major|minor|patch' | cat)
+            current=$(grep -m 1 -xE 'major|minor|patch' <<< "$labels" || true)
             if [ "$(rank "$current")" -lt "$(rank "$LABEL")" ]; then
               if [ -n "$current" ]; then
                 gh pr edit "$existing_pr" --remove-label "$current" --add-label "$LABEL"

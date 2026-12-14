@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from bs4 import BeautifulSoup
 
@@ -50,6 +50,12 @@ def _token_lifetime(token_data: dict[str, Any]) -> int:
     return lifetime if lifetime > 0 else DEFAULT_TOKEN_LIFETIME
 
 
+class TokenProvider(Protocol):
+    """Supply a valid bearer token. The host owns storage and refresh."""
+
+    async def __call__(self) -> str: ...
+
+
 class CowayAuthClient(CowayHttpClient):
     """Coway client with authentication and account setup."""
 
@@ -63,6 +69,7 @@ class CowayAuthClient(CowayHttpClient):
         timezone: str | None = None,
     ) -> None:
         super().__init__(session=session, timeout=timeout, timezone=timezone)
+        self._token_provider: TokenProvider | None = None
         self.username: str = username
         self.password: str = password
         self.skip_password_change: bool = skip_password_change
@@ -172,20 +179,30 @@ class CowayAuthClient(CowayHttpClient):
     async def _do_login(self) -> None:
         """Run the login flow. The caller must hold ``_token_lock``."""
 
-        login_url, cookies = await self._get_login_cookies()
-        auth_code = await self._get_auth_code(login_url, cookies)
-        self.access_token, self.refresh_token, lifetime = await self._get_token(auth_code)
-        self.token_expiration = datetime.now(UTC) + timedelta(seconds=lifetime)
-        LOGGER.debug("Token expiration set to %s.", self.token_expiration)
+        if self._token_provider is not None:
+            await self._load_external_token()
+        else:
+            login_url, cookies = await self._get_login_cookies()
+            auth_code = await self._get_auth_code(login_url, cookies)
+            self.access_token, self.refresh_token, lifetime = await self._get_token(auth_code)
+            self.token_expiration = datetime.now(UTC) + timedelta(seconds=lifetime)
         self.country_code = await self._get_country_code()
         self.places = await self._get_places()
+
+    async def _load_external_token(self) -> None:
+        provider = self._token_provider
+        if provider is None:
+            raise AuthError("Token provider is missing")
+        token = await provider()
+        if not isinstance(token, str) or not token.strip():
+            raise AuthError("Token provider did not return an access token")
+        self.access_token = token
 
     async def _get_login_cookies(self) -> tuple[str, SimpleCookie]:
         """Get the openid-connect login URL and associated cookies."""
 
         LOGGER.debug("Getting Coway login cookies")
         response, html_page = await self._get_oauth_page(Endpoint.OAUTH_URL)
-        LOGGER.debug("Login cookies response: %s", response)
 
         status = response.status
         if status != 200:
@@ -204,7 +221,6 @@ class CowayAuthClient(CowayHttpClient):
         login_url = form.get("action") if form is not None else None
         if not isinstance(login_url, str) or not login_url:
             raise CowayError("Coway API error: Coway servers did not return a valid Login URL.")
-        LOGGER.debug("Login URL obtained: %s", login_url)
         return login_url, cookies
 
     async def _get_auth_code(self, login_url: str, cookies: SimpleCookie) -> str:
@@ -232,11 +248,9 @@ class CowayAuthClient(CowayHttpClient):
 
         LOGGER.debug("Obtaining auth code")
         response = await self._post_auth(login_url, cookies, headers, data)
-        LOGGER.debug("Auth code response: %s", response)
 
         if isinstance(response, str):
             response = await self._post_auth(response, cookies, headers, password_skip_data)
-            LOGGER.debug("Auth code skip password response: %s", response)
             if isinstance(response, str):
                 raise CowayError(
                     "Coway servers kept returning the password change page after it was skipped."
@@ -262,7 +276,6 @@ class CowayAuthClient(CowayHttpClient):
         response = await self._post_endpoint(data)
 
         if "error" in response:
-            LOGGER.debug("Error obtaining access/refresh token. Response: %s", response)
             if response["error"].get("message") == ErrorMessages.INVALID_GRANT:
                 raise RateLimited(
                     "Failed fetching Coway access token. The account has likely "
@@ -280,7 +293,7 @@ class CowayAuthClient(CowayHttpClient):
         if access_token and refresh_token:
             return access_token, refresh_token, _token_lifetime(token_data)
 
-        raise CowayError(f"Failed fetching Coway access/refresh token. Response: {response}")
+        raise CowayError("Failed fetching Coway access/refresh token.")
 
     # ------------------------------------------------------------------
     # Token management
@@ -299,7 +312,9 @@ class CowayAuthClient(CowayHttpClient):
             return
 
         async with self._token_lock:
-            LOGGER.debug("Checking token")
+            if self._token_provider is not None:
+                await self._load_external_token()
+                return
 
             if (
                 self.access_token is None
@@ -366,15 +381,13 @@ class CowayAuthClient(CowayHttpClient):
         try:
             async with self._request("post", url, headers=headers, data=json.dumps(data)) as resp:
                 response = await self._response(resp)
-        except AuthError as exc:
-            LOGGER.warning("Token refresh rejected, falling back to full login: %s", exc)
+        except AuthError:
+            LOGGER.warning("Token refresh rejected, falling back to full login")
             await self._do_login()
             return
 
         if "error" in response:
-            LOGGER.warning(
-                "Token refresh failed, falling back to full login. Response: %s", response
-            )
+            LOGGER.warning("Token refresh failed, falling back to full login")
             await self._do_login()
             return
 
@@ -382,7 +395,7 @@ class CowayAuthClient(CowayHttpClient):
         self.access_token = token_data.get("accessToken")
         self.refresh_token = token_data.get("refreshToken")
         if self.access_token is None or self.refresh_token is None:
-            raise CowayError(f"Failed to refresh tokens. Response: {response}")
+            raise CowayError("Failed to refresh tokens.")
 
         self.token_expiration = datetime.now(UTC) + timedelta(seconds=_token_lifetime(token_data))
         LOGGER.debug("Tokens refreshed. New expiration: %s", self.token_expiration)
@@ -402,25 +415,20 @@ class CowayAuthClient(CowayHttpClient):
         response = await self._get_endpoint(endpoint=endpoint, headers=headers, params=None)
 
         if "data" in response:
-            if LOGGER.isEnabledFor(logging.DEBUG):
-                LOGGER.debug(
-                    "Country code response: %s",
-                    json.dumps(response["data"], indent=4),
-                )
             if "maintainInfos" in response["data"]:
                 raise ServerMaintenance("Coway Servers are undergoing maintenance.")
             member_info = response["data"].get("memberInfo", {})
             country_code = member_info.get("countryCode")
             if country_code is not None:
                 return str(country_code)
-            raise CowayError(f"Failed to get country code. Response: {response}")
+            raise CowayError("Failed to get country code.")
 
         if "error" in response:
             raise CowayError(
                 f"Failed to get country code associated with account. {response['error']}"
             )
 
-        raise CowayError(f"Unexpected response getting country code. Response: {response}")
+        raise CowayError("Unexpected response getting country code.")
 
     async def _get_places(self) -> list[dict[str, Any]]:
         """Fetch all places (homes) associated with the account."""
@@ -445,4 +453,4 @@ class CowayAuthClient(CowayHttpClient):
         if isinstance(places, list):
             return places
 
-        raise NoPlaces(f"No places found associated with the account. Response: {response}")
+        raise NoPlaces("No places found associated with the account.")

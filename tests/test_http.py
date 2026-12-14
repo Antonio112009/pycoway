@@ -185,9 +185,7 @@ class TestConnectionErrors:
         fake_session.add("get", self.URL, ClientConnectionError("boom"))
         client = CowayHttpClient(session=fake_session)
 
-        with pytest.raises(
-            CowayConnectionError, match=r"GET .*ClientConnectionError: boom"
-        ) as info:
+        with pytest.raises(CowayConnectionError, match=r"GET .*ClientConnectionError") as info:
             await client._get_endpoint(self.URL, {}, None)
 
         assert isinstance(info.value, CowayError)
@@ -210,7 +208,7 @@ class TestConnectionErrors:
         )
         client = CowayHttpClient(session=fake_session)
 
-        with pytest.raises(CowayConnectionError, match="truncated"):
+        with pytest.raises(CowayConnectionError, match="ClientPayloadError"):
             await client._get_purifier_html("nick", "serial", "MODEL", "p1")
 
     async def test_purifier_html_without_nickname_sends_empty_header(self, fake_session):
