@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from pycoway import PurifierDevice
 from pycoway.account.auth import TOKEN_REFRESH_MARGIN, CowayAuthClient
 from pycoway.client import CowayClient
 from pycoway.constants import CATEGORY_NAME, Endpoint, ErrorMessages
@@ -153,7 +154,7 @@ class TestLoginFlow:
         )
         client = CowayClient("email@example.com", "password", session=fake_session)
 
-        purifiers = await asyncio.wait_for(client.async_get_purifiers(), timeout=5)
+        purifiers = await asyncio.wait_for(client._get_purifiers(), timeout=5)
 
         assert [p["deviceSerial"] for p in purifiers] == ["S1"]
         (devices_get,) = fake_session.requests("get", f"{PLACES_URL}/p1/devices")
@@ -364,8 +365,8 @@ class TestPollRacingControlCommand:
 
         data, _ = await asyncio.wait_for(
             asyncio.gather(
-                client.async_get_purifiers_data(),
-                client.async_set_power(attr, True),
+                client.devices.refresh(),
+                PurifierDevice(client, attr).set_power(True),
             ),
             timeout=5,
         )

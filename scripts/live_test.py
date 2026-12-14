@@ -110,7 +110,7 @@ async def run(debug: bool, repeat: bool, env_file: str) -> int:
         t1 = time.perf_counter()
         print(f"login: {t1 - t0:.2f}s  (places: {len(client.places or [])})")
 
-        data = await client.async_get_purifiers_data()
+        data = await client.devices.refresh()
         t2 = time.perf_counter()
         print(f"first poll: {t2 - t1:.2f}s  ({len(data.purifiers)} purifier(s))")
 
@@ -119,7 +119,7 @@ async def run(debug: bool, repeat: bool, env_file: str) -> int:
 
         if repeat:
             t3 = time.perf_counter()
-            await client.async_get_purifiers_data()
+            await client.devices.refresh()
             print(f"\nsecond poll (warm caches): {time.perf_counter() - t3:.2f}s")
     finally:
         await client.close()

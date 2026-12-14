@@ -17,7 +17,7 @@
 - Filter health monitoring: pre-filter, MAX2, and odor filter with detailed supply info
 - Unified data from three API sources: IoT JSON, legacy REST, and HTML scrape
 - Automatic token and session management
-- Full test coverage with GitHub Actions CI
+- Automated tests on Python 3.14 and 3.15
 - Automated semantic version bumping, GitHub releases, and PyPI publishing
 
 ## Requirements
@@ -28,7 +28,7 @@
 ## Installation
 
 ```bash
-pip install pycoway
+pip install "pycoway>=4,<5"
 ```
 
 For local development:
@@ -50,7 +50,7 @@ from pycoway import CowayClient
 async def main() -> None:
     async with CowayClient("email@example.com", "password") as client:
         await client.login()
-        data = await client.async_get_purifiers_data()
+        data = await client.devices.refresh()
 
         for device_id, purifier in data.purifiers.items():
             print(f"{purifier.device_attr.name} ({device_id})")
@@ -84,55 +84,72 @@ Coway expects the account's IANA timezone with some requests. Pass it as `timezo
 client = CowayClient("email@example.com", "password", timezone="Europe/London")
 ```
 
-## Device Control
+## Device control
 
-Every control method accepts the `device_attr` from a `CowayPurifier` instance:
+Use `list()` to discover devices without fetching readings. Match a stable device ID
+when two purifiers have the same name. The following example changes only the
+selected purifier and leaves the other rooms alone.
 
 ```python
-import asyncio
-
 from pycoway import CowayClient, LightMode
 
 
-async def control_first_purifier() -> None:
-    async with CowayClient("email@example.com", "password") as client:
-        await client.login()
-        data = await client.async_get_purifiers_data()
-
-        purifier = next(iter(data.purifiers.values()))
-        attr = purifier.device_attr
-
-        await client.async_set_power(attr, is_on=True)
-        await client.async_set_auto_mode(attr)
-        await client.async_set_fan_speed(attr, speed="2")
-        await client.async_set_light(attr, light_on=True)
-        await client.async_set_light_mode(attr, LightMode.AQI_OFF)
-        await client.async_set_timer(attr, time="120")
-
-
-asyncio.run(control_first_purifier())
+async def configure(client: CowayClient, device_id: str) -> None:
+    for device in await client.devices.list():
+        if device.attributes.device_id != device_id:
+            continue
+        state = await device.refresh()
+        if state.is_on is False:
+            await device.set_power(True)
+        await device.set_mode("auto")
+        if "aqi_off" in device.capabilities.light_modes:
+            await device.set_light_mode(LightMode.AQI_OFF)
+        return
+    raise LookupError("Purifier not found")
 ```
 
-### Available Control Methods
+If you already poll the account, reuse the state from the same client.
+`for_state()` is synchronous and makes no network requests.
 
-| Method | Parameters | Description |
+```python
+data = await client.devices.refresh()
+if device_id in data.purifiers:
+    device = client.devices.for_state(data.purifiers[device_id])
+    await device.set_speed(2)
+```
+
+Commands leave the last snapshot intact. Call `await device.refresh()` to read
+back the state after the change has reached the purifier.
+
+## Migrating from 3.x to 4.0
+
+Version 4 removes the client-level device methods without a deprecation period.
+Existing login, token provider and session management code can stay in place.
+Use `pycoway<4` until you have migrated all call sites.
+
+| Previous call on the client | Replacement | Accepted values or result |
 |---|---|---|
-| `async_set_power()` | `is_on: bool` | Turn purifier on or off |
-| `async_set_auto_mode()` | — | Switch to auto mode |
-| `async_set_night_mode()` | — | Switch to night mode |
-| `async_set_eco_mode()` | — | Switch to eco mode (AP-1512HHS only) |
-| `async_set_rapid_mode()` | — | Switch to rapid mode (250s only) |
-| `async_set_fan_speed()` | `speed: str` | Set fan speed: `"1"`, `"2"`, or `"3"` |
-| `async_set_light()` | `light_on: bool` | Toggle light on/off (not for 250s) |
-| `async_set_light_mode()` | `light_mode: LightMode` | Set light mode for advanced models |
-| `async_set_timer()` | `time: str` | Off timer in minutes: `"0"`, `"60"`, `"120"`, `"240"`, `"480"` |
-| `async_set_smart_mode_sensitivity()` | `sensitivity: str` | `"1"` sensitive, `"2"` moderate, `"3"` insensitive |
-| `async_set_button_lock()` | `value: str` | `"1"` lock, `"0"` unlock |
-| `async_change_prefilter_setting()` | `value: int` | Wash frequency: `2`, `3`, or `4` weeks |
+| `async_get_purifiers()` | `client.devices.list()` | List of `PurifierDevice` objects |
+| `async_get_purifiers_data()` | `client.devices.refresh()` | Account snapshot with partial failures |
+| `async_set_power(attr, …)` | `device.set_power(True)` | Boolean |
+| `async_set_fan_speed(attr, "2")` | `device.set_speed(2)` | Integer 1, 2 or 3 |
+| `async_set_auto_mode`, `async_set_eco_mode`, `async_set_night_mode`, `async_set_rapid_mode` | `device.set_mode("auto")` | Check `device.capabilities.modes` |
+| `async_set_light(attr, …)` | `device.set_light(True)` | Boolean, with model-specific encoding |
+| `async_set_light_mode(attr, …)` | `device.set_light_mode(LightMode.OFF)` | Multi-mode models only |
+| `async_set_timer(attr, "120")` | `device.set_timer(120)` | 0, 60, 120, 240 or 480 minutes. Zero cancels the timer |
+| `async_set_smart_mode_sensitivity(attr, "2")` | `device.set_sensitivity(2)` | 1 sensitive, 2 moderate, 3 insensitive |
+| `async_set_button_lock(attr, "1")` | `device.set_button_lock(True)` | Boolean |
+| `async_change_prefilter_setting(attr, 3)` | `device.set_prefilter_cycle(3)` | 2, 3 or 4 weeks |
+| `async_get_iot_device_control(attr)` | `device.control_status()` | Raw control payload |
+
+Await each replacement in the table. Raw discovery, air, connectivity and filter
+helpers are now internal. Use `device.refresh()` for a typed snapshot including
+`network_status` and `filters`. Arbitrary raw commands via `async_control_purifier`
+have been removed. Use the typed controls above.
 
 ## Data Model
 
-`async_get_purifiers_data()` returns a `PurifierData` dataclass containing a `purifiers` dictionary keyed by device ID.
+`await client.devices.refresh()` returns a `PurifierData` dataclass containing a `purifiers` dictionary keyed by device ID.
 
 Each `CowayPurifier` includes:
 
@@ -205,7 +222,7 @@ For the complete schema, see [`src/pycoway/devices/models.py`](src/pycoway/devic
 
 ## Data Sources
 
-`async_get_purifiers_data()` combines three API sources automatically:
+`await client.devices.refresh()` combines three API sources automatically:
 
 | Source | Base URL | Provides |
 |---|---|---|
@@ -215,7 +232,9 @@ For the complete schema, see [`src/pycoway/devices/models.py`](src/pycoway/devic
 
 ## Exceptions
 
-All exceptions inherit from `CowayError`, including network failures: aiohttp connection errors, timeouts and truncated payloads are wrapped in `CowayConnectionError`, so a single `except CowayError` covers everything the client can raise.
+Catch `CowayError` for service and network failures, including timeouts and
+truncated responses. Invalid command arguments and unsupported modes can raise
+`ValueError` before a request is sent.
 
 ```python
 from pycoway import AuthError, CowayConnectionError, CowayError, PasswordExpired
@@ -239,7 +258,7 @@ If you're switching from the original `cowayaio` package:
 
 ```bash
 pip uninstall cowayaio
-pip install pycoway
+pip install "pycoway>=4,<5"
 ```
 
 Update your imports:
@@ -261,6 +280,7 @@ pip install -e ".[dev]"
 pytest
 ruff check .
 ruff format --check .
+mypy
 ```
 
 Feature work should branch from `development`, and pull requests merge into `development` first. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
@@ -287,7 +307,9 @@ src/pycoway/
 │   ├── auth.py            # Authentication (login, token refresh)
 │   └── maintenance.py     # Server maintenance checks
 ├── devices/
-│   ├── control.py         # Purifier control commands
+│   ├── collection.py      # DeviceCollection and PurifierDevice public API
+│   ├── capabilities.py    # Supported modes and controls by model
+│   ├── control.py         # Internal command transport
 │   ├── data.py            # Data fetching (legacy HTML + IoT JSON API)
 │   ├── models.py          # Dataclasses (CowayPurifier, FilterInfo, PurifierData)
 │   └── parser.py          # HTML/JSON response parsing and normalisation
@@ -295,28 +317,12 @@ src/pycoway/
     └── http.py            # HTTP base client with session management
 ```
 
-## License
-
-[MIT](LICENSE), originally authored by [RobertD502](https://github.com/RobertD502)
-
-## Device interface
-
-Use the collection to query one purifier without polling every room.
-
-    async with CowayClient(username, password, timezone="UTC") as client:
-        for device in await client.devices.list():
-            if device.name == "Office":
-                state = await device.refresh()
-                print(state.particulate_matter_2_5)
-                if "eco" in device.capabilities.modes:
-                    await device.set_mode("eco")
-
 ## Partial updates and token providers
 
-Each polling result exposes failed_device_ids for unavailable devices. A missing
+Each account snapshot exposes `failed_device_ids` for unavailable devices. A missing
 reading is unknown. A failed account or a poll with no usable devices raises an
 exception. Filter details are cached per purifier for up to ten minutes, so
-a physical reset can take that long to appear. Use purifier.capabilities to
+a physical reset can take that long to appear. Use `device.capabilities` to
 inspect model-specific modes and lighting before issuing commands.
 
 Hosts managing their own token lifecycle can use
@@ -326,3 +332,7 @@ not register an application or grant access. Coway device authorization is
 pending provider documentation. Password login remains available.
 
 Do not share raw login responses, URLs, account data or device identifiers.
+
+## License
+
+[MIT](LICENSE), originally authored by [RobertD502](https://github.com/RobertD502)

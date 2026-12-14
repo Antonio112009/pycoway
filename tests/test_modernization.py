@@ -71,15 +71,14 @@ async def test_rate_limit_has_retry_hint(fake_session):
 
 async def test_device_interface_discovers_once_and_refreshes_only_one():
     client = CowayClient("user", "password")
-    client.async_get_purifiers = AsyncMock(
+    client._get_purifiers = AsyncMock(
         return_value=[
             {"deviceSerial": "a", "placeId": "p", "productModel": "AP-1720G"},
             {"deviceSerial": "b", "placeId": "p"},
         ]
     )
-    client.async_get_iot_user_devices = AsyncMock(return_value=[])
-    client.async_set_rapid_mode = AsyncMock()
-    client.async_set_fan_speed = AsyncMock()
+    client._get_iot_user_devices = AsyncMock(return_value=[])
+    client._send_control = AsyncMock()
     client._build_purifier_from_device = AsyncMock()
     first, other = await client.devices.list()
     client._build_purifier_from_device.assert_not_awaited()
@@ -88,18 +87,20 @@ async def test_device_interface_discovers_once_and_refreshes_only_one():
     client._build_purifier_from_device.assert_awaited_once()
     await first.set_mode("rapid")
     await first.set_speed(2)
-    client.async_set_rapid_mode.assert_awaited_once_with(first.attributes)
-    client.async_set_fan_speed.assert_awaited_once_with(first.attributes, "2")
+    assert [call.args[:3] for call in client._send_control.await_args_list] == [
+        (first.attributes, "0002", "5"),
+        (first.attributes, "0003", "2"),
+    ]
     with pytest.raises(ValueError):
         await other.set_mode("rapid")
-    client.async_set_rapid_mode.assert_awaited_once()
+    assert client._send_control.await_count == 2
 
 
 async def test_filter_response_without_list_keeps_fallback():
     client = CowayClient("user", "password")
     client._check_token = AsyncMock()
     client._get_endpoint = AsyncMock(return_value={"data": None})
-    assert await client.async_fetch_filter_status("place", "device", "name") == []
+    assert await client._fetch_filter_status("place", "device", "name") == []
 
 
 async def test_transport_message_omits_session_data(fake_session):
@@ -113,3 +114,29 @@ async def test_transport_message_omits_session_data(fake_session):
     with pytest.raises(CowayConnectionError) as error:
         await client._get_endpoint(url, {}, None)
     assert "private-value" not in str(error.value)
+
+
+def test_device_operations_are_not_on_client():
+    removed = (
+        "async_set_",
+        "async_get_purifiers",
+        "async_get_iot_",
+        "async_fetch_filter_status",
+        "async_control_purifier",
+        "async_change_prefilter_setting",
+    )
+    assert not any(name.startswith(removed) for name in dir(CowayClient))
+
+
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [("set_speed", "1"), ("set_speed", True), ("set_sensitivity", 4), ("set_timer", 10)],
+)
+async def test_invalid_command_never_sent(sample_device, method, value):
+    from pycoway import PurifierDevice
+
+    client = CowayClient("user", "password")
+    client._send_control = AsyncMock()
+    with pytest.raises(ValueError):
+        await getattr(PurifierDevice(client, sample_device), method)(value)
+    client._send_control.assert_not_awaited()

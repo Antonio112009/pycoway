@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from pycoway import CowayClient
 from pycoway.constants import Endpoint
 from pycoway.devices.data import CowayDataClient
 from pycoway.devices.models import DeviceAttributes
@@ -135,12 +136,12 @@ class TestAsyncGetIOTDeviceControl:
             "netStatus": True,
         }
         client = _mock_iot_client({"data": payload})
-        result = await client.async_get_iot_device_control(iot_device_attr)
+        result = await client._get_iot_device_control(iot_device_attr)
         assert result == payload
 
     async def test_correct_url(self, iot_device_attr):
         client = _mock_iot_client({"data": {}})
-        await client.async_get_iot_device_control(iot_device_attr)
+        await client._get_iot_device_control(iot_device_attr)
         call_args = client._get_iot_endpoint.call_args
         url = call_args[0][0]
         assert url == (
@@ -150,7 +151,7 @@ class TestAsyncGetIOTDeviceControl:
     async def test_raises_on_error(self, iot_device_attr):
         client = _mock_iot_client({"error": "unauthorized"})
         with pytest.raises(CowayError, match="IoT control-status failed"):
-            await client.async_get_iot_device_control(iot_device_attr)
+            await client._get_iot_device_control(iot_device_attr)
 
 
 class TestAsyncGetIOTAirHome:
@@ -160,38 +161,38 @@ class TestAsyncGetIOTAirHome:
             "prodStatus": {"power": "1", "prodMode": "0"},
         }
         client = _mock_iot_client({"data": payload})
-        result = await client.async_get_iot_air_home(iot_device_attr)
+        result = await client._get_iot_air_home(iot_device_attr)
         assert result == payload
 
     async def test_correct_url(self, iot_device_attr):
         client = _mock_iot_client({"data": {}})
-        await client.async_get_iot_air_home(iot_device_attr)
+        await client._get_iot_air_home(iot_device_attr)
         url = client._get_iot_endpoint.call_args[0][0]
         assert url == (f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_AIR_HOME}/FAKE0TEST0000000001/home")
 
     async def test_raises_on_error(self, iot_device_attr):
         client = _mock_iot_client({"error": "server error"})
         with pytest.raises(CowayError, match="IoT air home failed"):
-            await client.async_get_iot_air_home(iot_device_attr)
+            await client._get_iot_air_home(iot_device_attr)
 
 
 class TestAsyncGetIOTDeviceConn:
     async def test_returns_data(self, iot_device_attr):
         payload = {"netStatus": "online"}
         client = _mock_iot_client({"data": payload})
-        result = await client.async_get_iot_device_conn(iot_device_attr)
+        result = await client._get_iot_device_conn(iot_device_attr)
         assert result == payload
 
     async def test_correct_url(self, iot_device_attr):
         client = _mock_iot_client({"data": {}})
-        await client.async_get_iot_device_conn(iot_device_attr)
+        await client._get_iot_device_conn(iot_device_attr)
         url = client._get_iot_endpoint.call_args[0][0]
         assert url == f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONN}"
 
     async def test_raises_on_error(self, iot_device_attr):
         client = _mock_iot_client({"error": "timeout"})
         with pytest.raises(CowayError, match="IoT device connection failed"):
-            await client.async_get_iot_device_conn(iot_device_attr)
+            await client._get_iot_device_conn(iot_device_attr)
 
 
 class TestExtractIOTParsedInfo:
@@ -304,7 +305,7 @@ class TestExtractIOTParsedInfo:
 class TestIOTDevicesCache:
     def _client(self, devices: list[dict]) -> CowayDataClient:
         client = CowayDataClient("email@example.com", "password")
-        client.async_get_iot_user_devices = AsyncMock(return_value=devices)
+        client._get_iot_user_devices = AsyncMock(return_value=devices)
         return client
 
     async def test_second_call_uses_cache(self):
@@ -313,39 +314,66 @@ class TestIOTDevicesCache:
         second = await client._get_iot_devices_by_barcode()
         assert first == {"B1": {"barcode": "B1", "ordNo": "1"}}
         assert second == first
-        client.async_get_iot_user_devices.assert_awaited_once()
+        client._get_iot_user_devices.assert_awaited_once()
 
     async def test_empty_result_is_not_cached(self):
         client = self._client([])
         assert await client._get_iot_devices_by_barcode() == {}
         assert await client._get_iot_devices_by_barcode() == {}
-        assert client.async_get_iot_user_devices.await_count == 2
+        assert client._get_iot_user_devices.await_count == 2
 
 
-class TestAsyncGetPurifiersData:
-    def _client(self) -> CowayDataClient:
-        client = CowayDataClient("email@example.com", "password")
+class TestCollectionRefresh:
+    def _client(self) -> CowayClient:
+        client = CowayClient("email@example.com", "password")
         client._check_token = AsyncMock()
         client.places = [{"placeId": "p1", "deviceCnt": 1}]
-        client.async_get_purifiers = AsyncMock(
+        client._get_purifiers = AsyncMock(
             return_value=[
                 {"deviceSerial": "SER1", "dvcNick": "Bedroom", "placeId": "p1"},
                 {"deviceSerial": "SER2", "dvcNick": "Office", "placeId": "p1"},
             ]
         )
-        client.async_get_iot_user_devices = AsyncMock(return_value=[])
+        client._get_iot_user_devices = AsyncMock(return_value=[])
         client.async_server_maintenance_notice = AsyncMock()
-        client.async_get_iot_device_control = AsyncMock(
+        client._get_iot_device_control = AsyncMock(
             return_value={"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}
         )
-        client.async_get_iot_air_home = AsyncMock(return_value={})
+        client._get_iot_air_home = AsyncMock(return_value={})
         client._get_purifier_html = AsyncMock(side_effect=CowayError("no html"))
-        client.async_fetch_filter_status = AsyncMock(return_value=[])
+        client._fetch_filter_status = AsyncMock(return_value=[])
         return client
+
+    async def test_batch_device_reuses_snapshot_and_targets_second_purifier(self):
+        client = self._client()
+        data = await client.devices.refresh()
+        state = data.purifiers["SER2"]
+        device = client.devices.for_state(state)
+        assert device.state is state
+        client._control_purifier = AsyncMock(return_value={"code": "S1000"})
+        await device.set_power(True)
+        client._control_purifier.assert_awaited_once_with(state.device_attr, "0001", "1")
+        assert client._get_iot_device_control.await_count == 2
+        client._get_purifiers.assert_awaited_once()
+        assert (await device.refresh()).device_attr.device_id == "SER2"
+        assert client._get_iot_device_control.await_count == 3
+        client._get_purifiers.assert_awaited_once()
+
+    @pytest.mark.parametrize(("model", "eco", "speed"), [("400S", True, 1), ("250S", False, 9)])
+    async def test_transient_auto_eco(self, model, eco, speed):
+        client = self._client()
+        state = (await client.devices.refresh()).purifiers["SER1"]
+        state.device_attr.model_code = model
+        state.eco_mode = eco
+        state.fan_speed = speed
+        client._control_purifier = AsyncMock(return_value={"code": "S1000"})
+        device = client.devices.for_state(state)
+        await device.set_mode("eco")
+        client._control_purifier.assert_awaited_once_with(state.device_attr, "0002", "6")
 
     async def test_builds_all_devices_concurrently(self):
         client = self._client()
-        data = await client.async_get_purifiers_data()
+        data = await client.devices.refresh()
 
         assert set(data.purifiers) == {"SER1", "SER2"}
         assert data.purifiers["SER1"].is_on is True
@@ -356,9 +384,9 @@ class TestAsyncGetPurifiersData:
 
     async def test_failed_device_raises(self):
         client = self._client()
-        client.async_get_iot_device_control = AsyncMock(side_effect=CowayError("boom"))
+        client._get_iot_device_control = AsyncMock(side_effect=CowayError("boom"))
         with pytest.raises(CowayError, match="boom"):
-            await client.async_get_purifiers_data()
+            await client.devices.refresh()
 
     async def test_additional_device_failures_are_logged(self, caplog):
         client = self._client()
@@ -366,13 +394,13 @@ class TestAsyncGetPurifiersData:
         async def fail_per_device(attr):
             raise CowayError(f"boom-{attr.device_id}")
 
-        client.async_get_iot_device_control = fail_per_device
+        client._get_iot_device_control = fail_per_device
 
         with (
             caplog.at_level(logging.WARNING, logger="pycoway"),
             pytest.raises(CowayError, match="boom-SER1"),
         ):
-            await client.async_get_purifiers_data()
+            await client.devices.refresh()
 
         assert "purifier 2 also failed" in caplog.text
         assert "boom-SER2" not in caplog.text
@@ -380,62 +408,60 @@ class TestAsyncGetPurifiersData:
 
     async def test_html_failure_does_not_fail_device(self):
         client = self._client()
-        data = await client.async_get_purifiers_data()
+        data = await client.devices.refresh()
         assert data.purifiers["SER1"].mcu_version is None
         assert data.purifiers["SER1"].lux_sensor is None
 
     async def test_device_without_serial_or_barcode_raises(self):
         client = self._client()
-        client.async_get_purifiers = AsyncMock(return_value=[{"dvcNick": "Ghost"}])
+        client._get_purifiers = AsyncMock(return_value=[{"dvcNick": "Ghost"}])
         with pytest.raises(CowayError, match="Ghost has neither a serial number nor a barcode"):
-            await client.async_get_purifiers_data()
+            await client.devices.refresh()
 
     async def test_device_without_nickname_is_built(self):
         client = self._client()
-        client.async_get_purifiers = AsyncMock(
-            return_value=[{"deviceSerial": "SER1", "placeId": "p1"}]
-        )
-        data = await client.async_get_purifiers_data()
+        client._get_purifiers = AsyncMock(return_value=[{"deviceSerial": "SER1", "placeId": "p1"}])
+        data = await client.devices.refresh()
 
         assert set(data.purifiers) == {"SER1"}
         client._get_purifier_html.assert_awaited_once_with(None, "SER1", "", "p1")
-        client.async_fetch_filter_status.assert_awaited_once_with("p1", "SER1", "SER1")
+        client._fetch_filter_status.assert_awaited_once_with("p1", "SER1", "SER1")
 
     async def test_isolate_control_failure(self):
         client = self._client()
-        client.async_get_iot_device_control.side_effect = [
+        client._get_iot_device_control.side_effect = [
             CowayError("offline"),
             {"controlStatus": {"0001": 1}},
         ]
-        data = await client.async_get_purifiers_data()
+        data = await client.devices.refresh()
         assert set(data.purifiers) == {"SER2"}
         assert data.failed_device_ids == ("SER1",)
 
     async def test_fallback_filter_from_json(self):
         client = self._client()
-        client.async_get_iot_air_home.return_value = {
+        client._get_iot_air_home.return_value = {
             "filterList": [{"filterName": "Max2", "filterPer": "61"}]
         }
-        client.async_fetch_filter_status.side_effect = [CowayError("timeout"), []]
-        data = await client.async_get_purifiers_data()
+        client._fetch_filter_status.side_effect = [CowayError("timeout"), []]
+        data = await client.devices.refresh()
         assert [p.max2_pct for p in data.purifiers.values()] == [61, 61]
 
     async def test_supplies_cache(self, monkeypatch):
         client = self._client()
-        client.async_fetch_filter_status.return_value = [{"supplyNm": "Max2", "filterRemain": 0}]
+        client._fetch_filter_status.return_value = [{"supplyNm": "Max2", "filterRemain": 0}]
         monkeypatch.setattr("pycoway.devices.data.monotonic", lambda: 100)
-        await client.async_get_purifiers_data()
-        data = await client.async_get_purifiers_data()
+        await client.devices.refresh()
+        data = await client.devices.refresh()
         assert data.purifiers["SER2"].max2_pct == 0
-        assert client.async_fetch_filter_status.await_count == 2
+        assert client._fetch_filter_status.await_count == 2
         monkeypatch.setattr("pycoway.devices.data.monotonic", lambda: 701)
-        await client.async_get_purifiers_data()
-        assert client.async_fetch_filter_status.await_count == 4
+        await client.devices.refresh()
+        assert client._fetch_filter_status.await_count == 4
 
     async def test_global_failure_is_not_swallowed(self):
         from pycoway import RateLimited
 
         client = self._client()
-        client.async_fetch_filter_status.side_effect = [RateLimited(), []]
+        client._fetch_filter_status.side_effect = [RateLimited(), []]
         with pytest.raises(RateLimited):
-            await client.async_get_purifiers_data()
+            await client.devices.refresh()

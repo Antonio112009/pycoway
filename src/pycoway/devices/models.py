@@ -27,6 +27,7 @@ class DeviceAttributes:
     station_cd: str | None = None
     self_manage_yn: str | None = None
     mqtt_device: bool = field(default=False)
+    html_model_code: str | None = None
 
 
 @dataclass(slots=True)

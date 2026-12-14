@@ -120,7 +120,7 @@ class TestNoticeIsBestEffort:
         client = _client(fake_session)
 
         with caplog.at_level(logging.WARNING, logger="pycoway"):
-            data = await asyncio.wait_for(client.async_get_purifiers_data(), timeout=5)
+            data = await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
         assert data.purifiers["S1"].is_on is True
         assert "Could not fetch the Coway maintenance notice" in caplog.text
