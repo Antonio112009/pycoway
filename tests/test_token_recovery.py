@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pycoway import PurifierDevice
 from pycoway.client import CowayClient
 from pycoway.constants import Endpoint, ErrorMessages
 from pycoway.devices.models import DeviceAttributes
@@ -59,7 +60,7 @@ class TestPollRecovery:
         client = _client(fake_session)
 
         with caplog.at_level(logging.WARNING, logger="pycoway"):
-            data = await asyncio.wait_for(client.async_get_purifiers_data(), timeout=5)
+            data = await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
         assert data.purifiers["S1"].is_on is True
         assert client.access_token == "acc-1"
@@ -72,7 +73,7 @@ class TestPollRecovery:
         client = _client(fake_session)
 
         with pytest.raises(CowayError, match="again right after logging in") as info:
-            await asyncio.wait_for(client.async_get_purifiers_data(), timeout=5)
+            await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
         # Credentials work (the login succeeded), so this must not ask the
         # caller to re-authenticate.
@@ -84,7 +85,7 @@ class TestPollRecovery:
         client._do_login = AsyncMock(side_effect=AuthError("bad password"))
 
         with pytest.raises(AuthError, match="bad password"):
-            await client.async_get_purifiers_data()
+            await client.devices.refresh()
 
     async def test_token_replaced_concurrently_skips_login(self):
         client = CowayClient("email@example.com", "password", session=FakeSession())
@@ -99,7 +100,7 @@ class TestPollRecovery:
         client._get_purifiers_data = AsyncMock(side_effect=rejected_then_ok)
         client._do_login = AsyncMock()
 
-        assert await client.async_get_purifiers_data() == "data"
+        assert await client.devices.refresh() == "data"
         client._do_login.assert_not_awaited()
 
 
@@ -111,7 +112,7 @@ class TestControlRecovery:
         fake_session.add("post", control_url, EXPIRED, ok)
         client = _client(fake_session)
 
-        await asyncio.wait_for(client.async_set_power(ATTR, True), timeout=5)
+        await asyncio.wait_for(PurifierDevice(client, ATTR).set_power(True), timeout=5)
 
         sent = fake_session.requests("post", control_url)
         assert [c["headers"]["authorization"] for c in sent] == [
@@ -126,14 +127,14 @@ class TestControlRecovery:
         fake_session.add("post", url, EXPIRED, ok)
         client = _client(fake_session)
 
-        await asyncio.wait_for(client.async_change_prefilter_setting(ATTR, 3), timeout=5)
+        await asyncio.wait_for(PurifierDevice(client, ATTR).set_prefilter_cycle(3), timeout=5)
 
         assert len(fake_session.requests("post", url)) == 2
 
     async def test_invalid_prefilter_value_sends_nothing(self, fake_session):
         client = _client(fake_session)
         with pytest.raises(CowayError, match="Invalid prefilter value"):
-            await client.async_change_prefilter_setting(ATTR, 5)  # type: ignore[arg-type]
+            await PurifierDevice(client, ATTR).set_prefilter_cycle(5)  # type: ignore[arg-type]
         assert fake_session.calls == []
 
 
@@ -175,7 +176,7 @@ class TestLogsWithoutEmail:
         client = _client(fake_session)
 
         with caplog.at_level(logging.DEBUG, logger="pycoway"):
-            await asyncio.wait_for(client.async_get_purifiers_data(), timeout=5)
+            await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
         assert caplog.records
         assert "email@example.com" not in caplog.text

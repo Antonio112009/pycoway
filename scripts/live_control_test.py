@@ -27,11 +27,11 @@ POLL_INTERVAL = 1.0
 POLL_TIMEOUT = 30.0
 
 
-async def _wait_for_status(client, attr, code: str, expected: int) -> float | None:
+async def _wait_for_status(device, code: str, expected: int) -> float | None:
     """Poll the control status until `code` == `expected`; return seconds or None."""
     start = time.perf_counter()
     while time.perf_counter() - start < POLL_TIMEOUT:
-        control = await client.async_get_iot_device_control(attr)
+        control = await device.control_status()
         raw = control.get("controlStatus", {}).get(code)
         try:
             current = int(raw)
@@ -43,12 +43,12 @@ async def _wait_for_status(client, attr, code: str, expected: int) -> float | No
     return None
 
 
-async def _step(client, attr, label: str, command, code: str, expected: int) -> bool:
+async def _step(device, label: str, command, code: str, expected: int) -> bool:
     """Run one control command and report API + propagation timing."""
     t0 = time.perf_counter()
     await command()
     api_time = time.perf_counter() - t0
-    seen_in = await _wait_for_status(client, attr, code, expected)
+    seen_in = await _wait_for_status(device, code, expected)
     if seen_in is None:
         print(f"  {label:<28} API {api_time:5.2f}s  NOT CONFIRMED in {POLL_TIMEOUT:.0f}s")
         return False
@@ -67,10 +67,10 @@ async def run() -> int:
     ok = True
     try:
         await client.login()
-        data = await client.async_get_purifiers_data()
+        data = await client.devices.refresh()
         device_id, purifier = next(iter(data.purifiers.items()))
-        attr = purifier.device_attr
-        print(f"Testing controls on {attr.name} ({_mask(device_id)})")
+        device = client.devices.for_state(purifier)
+        print(f"Testing controls on {device.name} ({_mask(device_id)})")
         print(
             f"Initial state: on={purifier.is_on} light_on={purifier.light_on} "
             f"light_mode={purifier.light_mode} fan={purifier.fan_speed} "
@@ -82,70 +82,70 @@ async def run() -> int:
             print("Purifier is off — turn it on first so mode/fan tests are meaningful.")
             return 1
 
-        control = client.async_get_iot_device_control  # warm reference for polling
+        multi = len(device.capabilities.light_modes) > 2
+        if multi and purifier.light_mode not in (0, 2):
+            print("Select a simple on/off light state before running this test.")
+            return 1
+        off, on = (2, 0) if multi else (0, 2)
 
         # --- Light: toggle off, then restore -------------------------------
-        original_light_on = bool(purifier.light_on)
+        original_light_on = purifier.light_mode == 0 if multi else bool(purifier.light_on)
         ok &= await _step(
-            client,
-            attr,
+            device,
             "light off",
-            lambda: client.async_set_light(attr, False),
+            lambda: device.set_light(False),
             CommandCode.LIGHT,
-            0,
+            off,
         )
         ok &= await _step(
-            client,
-            attr,
+            device,
             f"light restore ({'on' if original_light_on else 'off'})",
-            lambda: client.async_set_light(attr, original_light_on),
+            lambda: device.set_light(original_light_on),
             CommandCode.LIGHT,
-            2 if original_light_on else 0,
+            on if original_light_on else off,
         )
 
         # --- Fan speed: manual 1, then restore prior mode/speed ------------
         ok &= await _step(
-            client,
-            attr,
+            device,
             "fan speed -> 1",
-            lambda: client.async_set_fan_speed(attr, "1"),
+            lambda: device.set_speed(1),
             CommandCode.FAN_SPEED,
             1,
         )
         if purifier.eco_mode:
             restore_label, restore_cmd, restore_expected = (
                 "restore eco mode",
-                lambda: client.async_set_eco_mode(attr),
+                lambda: device.set_mode("eco"),
                 6,
             )
         elif purifier.night_mode:
             restore_label, restore_cmd, restore_expected = (
                 "restore night mode",
-                lambda: client.async_set_night_mode(attr),
+                lambda: device.set_mode("night"),
                 2,
             )
         elif purifier.rapid_mode:
             restore_label, restore_cmd, restore_expected = (
                 "restore rapid mode",
-                lambda: client.async_set_rapid_mode(attr),
+                lambda: device.set_mode("rapid"),
                 5,
             )
         elif purifier.auto_mode:
             restore_label, restore_cmd, restore_expected = (
                 "restore auto mode",
-                lambda: client.async_set_auto_mode(attr),
+                lambda: device.set_mode("auto"),
                 1,
             )
         else:
-            speed = str(purifier.fan_speed) if purifier.fan_speed in (1, 2, 3) else "1"
+            speed = purifier.fan_speed if purifier.fan_speed in (1, 2, 3) else 1
             restore_label, restore_cmd, restore_expected = (
                 f"restore fan speed {speed}",
-                lambda: client.async_set_fan_speed(attr, speed),
+                lambda: device.set_speed(speed),
                 int(speed),
             )
             ok &= await _step(
-                client,
-                attr,
+                device,
                 restore_label,
                 restore_cmd,
                 CommandCode.FAN_SPEED,
@@ -154,7 +154,7 @@ async def run() -> int:
             restore_cmd = None
         if restore_cmd is not None:
             confirmed = await _step(
-                client, attr, restore_label, restore_cmd, CommandCode.MODE, restore_expected
+                device, restore_label, restore_cmd, CommandCode.MODE, restore_expected
             )
             if not confirmed and purifier.eco_mode:
                 # Seen on AP-2015E: the API answers S1000/OK for mode 6 but the
@@ -165,10 +165,9 @@ async def run() -> int:
                     "to get eco back."
                 )
                 await _step(
-                    client,
-                    attr,
+                    device,
                     "fallback: auto mode",
-                    lambda: client.async_set_auto_mode(attr),
+                    lambda: device.set_mode("auto"),
                     CommandCode.MODE,
                     1,
                 )
@@ -177,24 +176,22 @@ async def run() -> int:
 
         # --- Timer: 60 minutes, then off -----------------------------------
         ok &= await _step(
-            client,
-            attr,
+            device,
             "timer -> 60 min",
-            lambda: client.async_set_timer(attr, "60"),
+            lambda: device.set_timer(60),
             CommandCode.TIMER,
             60,
         )
         ok &= await _step(
-            client,
-            attr,
+            device,
             "timer -> off",
-            lambda: client.async_set_timer(attr, "0"),
+            lambda: device.set_timer(0),
             CommandCode.TIMER,
             0,
         )
 
         # Final sanity read
-        final = await control(attr)
+        final = await device.control_status()
         status = final.get("controlStatus", {})
         print(
             f"\nFinal raw status: power={status.get(CommandCode.POWER)} "

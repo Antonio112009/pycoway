@@ -56,6 +56,7 @@ This project uses [Ruff](https://docs.astral.sh/ruff/) for linting and formattin
 ```bash
 ruff check .
 ruff format --check .
+mypy
 ```
 
 ## Code Style
@@ -76,7 +77,9 @@ src/pycoway/
 │   ├── auth.py            # Authentication (login, token refresh)
 │   └── maintenance.py     # Server maintenance checks
 ├── devices/
-│   ├── control.py         # Purifier control commands
+│   ├── collection.py      # DeviceCollection and PurifierDevice public API
+│   ├── capabilities.py    # Supported modes and controls by model
+│   ├── control.py         # Internal command transport
 │   ├── data.py            # Data fetching (purifiers, filters, air quality)
 │   ├── models.py          # Dataclasses (CowayPurifier, PurifierData)
 │   └── parser.py          # HTML/JSON response parsing

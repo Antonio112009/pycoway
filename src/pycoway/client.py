@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class CowayClient(CowayControlClient):
-    """Coway IoCare API client with a backwards-compatible password constructor."""
+    """Coway IoCare API client with a device collection."""
 
     @cached_property
     def devices(self) -> DeviceCollection:

@@ -49,7 +49,7 @@ class TestCowayClient:
             client.login = AsyncMock(side_effect=_fake_login)
             client._create_endpoint_header = AsyncMock(return_value={})
 
-            assert await client.async_get_purifiers() == []
+            assert await client._get_purifiers() == []
             client.login.assert_awaited_once()
         finally:
             await client.close()
@@ -76,7 +76,7 @@ class TestCowayClient:
                 caplog.at_level(logging.WARNING, logger="pycoway"),
                 pytest.raises(CowayError, match="boom-p1"),
             ):
-                await client.async_get_purifiers()
+                await client._get_purifiers()
         finally:
             await client.close()
 
