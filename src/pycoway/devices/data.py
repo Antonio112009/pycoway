@@ -32,6 +32,7 @@ from pycoway.exceptions import (
     RateLimited,
     ServerMaintenance,
 )
+from pycoway.transport.http import dict_rows, response_data
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Sequence
@@ -112,9 +113,7 @@ class CowayDataClient(CowayMaintenanceClient):
                 f"Response: {response['error']}"
             )
 
-        devices = response.get("data", {}).get("content")
-        if not devices:
-            return []
+        devices = dict_rows(response_data(response).get("content"))
         return [d for d in devices if d.get("categoryName") == CATEGORY_NAME]
 
     async def _get_purifiers(self) -> list[dict[str, Any]]:
@@ -132,18 +131,12 @@ class CowayDataClient(CowayMaintenanceClient):
             if place.get("deviceCnt"):
                 places.append(place)
 
+        # A rejected token propagates as TokenRejected: the public entry
+        # points wrap this in _with_token_recovery, which logs in once.
         results = await asyncio.gather(
             *(self._fetch_place_devices(place, headers, params) for place in places),
             return_exceptions=True,
         )
-        if any(isinstance(r, AuthError) for r in results):
-            LOGGER.debug("Access and refresh tokens are invalid. Fetching new tokens.")
-            await self.login()
-            headers = await self._create_endpoint_header()
-            results = await asyncio.gather(
-                *(self._fetch_place_devices(place, headers, params) for place in places),
-                return_exceptions=True,
-            )
 
         labels = [f"place {n}" for n in range(1, len(places) + 1)]
         purifiers: list[dict[str, Any]] = []
@@ -345,15 +338,9 @@ class CowayDataClient(CowayMaintenanceClient):
             raise CowayError(
                 f"Failed to get filter status for purifier {name}: {response['error']}"
             )
-        payload = response.get("data")
-        supplies = payload.get("suppliesList") if isinstance(payload, dict) else None
-        if not isinstance(supplies, list):
-            return []
+        supplies = dict_rows(response_data(response).get("suppliesList"))
         return [
-            row
-            for row in supplies
-            if isinstance(row, dict)
-            and row.get("filterRemainStatus") not in ("NONE", "UNAVAILABLE")
+            row for row in supplies if row.get("filterRemainStatus") not in ("NONE", "UNAVAILABLE")
         ]
 
     async def _get_iot_devices_by_barcode(self) -> dict[str, dict[str, Any]]:
@@ -392,8 +379,7 @@ class CowayDataClient(CowayMaintenanceClient):
         if "error" in response:
             LOGGER.debug("IoT user-devices unavailable")
             return []
-        devices: list[dict[str, Any]] = response.get("data", {}).get("deviceInfos", [])
-        return devices
+        return dict_rows(response_data(response).get("deviceInfos"))
 
     # ------------------------------------------------------------------
     # IoT JSON API methods
@@ -451,8 +437,7 @@ class CowayDataClient(CowayMaintenanceClient):
         response = await self._get_iot_endpoint(url, params, trcode=TrCode.DEVICE_CONTROL)
         if "error" in response:
             raise CowayError(f"IoT control-status failed for {attr.name}: {response['error']}")
-        data: dict[str, Any] = response.get("data", {})
-        return data
+        return response_data(response)
 
     async def _get_iot_air_home(self, attr: DeviceAttributes) -> dict[str, Any]:
         """Fetch air-quality home data via the IoT JSON API."""
@@ -464,18 +449,4 @@ class CowayDataClient(CowayMaintenanceClient):
         response = await self._get_iot_endpoint(url, params, trcode=TrCode.AIR_HOME)
         if "error" in response:
             raise CowayError(f"IoT air home failed for {attr.name}: {response['error']}")
-        data: dict[str, Any] = response.get("data", {})
-        return data
-
-    async def _get_iot_device_conn(self, attr: DeviceAttributes) -> dict[str, Any]:
-        """Fetch device connection status via the IoT JSON API."""
-
-        await self._check_token()
-
-        url = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONN}"
-        params = self._iot_device_params(attr)
-        response = await self._get_iot_endpoint(url, params, trcode=TrCode.DEVICE_CONN)
-        if "error" in response:
-            raise CowayError(f"IoT device connection failed for {attr.name}: {response['error']}")
-        data: dict[str, Any] = response.get("data", {})
-        return data
+        return response_data(response)

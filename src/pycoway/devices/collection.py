@@ -99,6 +99,7 @@ class PurifierDevice:
 
     async def set_prefilter_cycle(self, weeks: Literal[2, 3, 4]) -> None:
         """Change the wash interval and invalidate this purifier's filter cache."""
+        _validate_number(weeks, (2, 3, 4), "pre-filter wash frequency")
         await self._client._change_prefilter_setting(self.attributes, weeks)
 
 

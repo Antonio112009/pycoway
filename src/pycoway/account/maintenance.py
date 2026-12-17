@@ -16,6 +16,7 @@ from pycoway.constants import (
     Parameter,
 )
 from pycoway.exceptions import CowayError
+from pycoway.transport.http import dict_rows, response_data
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -91,7 +92,7 @@ class CowayMaintenanceClient(CowayAuthClient):
         # Mark the list as checked so we don't hit the server again until TTL expires.
         self._notices_checked_at = now
 
-        notices = list_response.get("data", {}).get("content")
+        notices = dict_rows(response_data(list_response).get("content"))
         if not notices:
             return
 
@@ -124,7 +125,7 @@ class CowayMaintenanceClient(CowayAuthClient):
         if "error" in latest_notice:
             raise CowayError(f"Failed to get latest maintenance notice: {latest_notice['error']}")
 
-        notice_data = latest_notice.get("data") or {}
+        notice_data = response_data(latest_notice)
         content = notice_data.get("content")
         if not isinstance(content, str):
             raise CowayError(f"Maintenance notice {notice_seq} has no content.")

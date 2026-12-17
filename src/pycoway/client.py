@@ -9,7 +9,7 @@ from pycoway.devices.control import CowayControlClient
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
-    from pycoway.account.auth import TokenProvider
+    from pycoway.account.auth import TokenProvider, TokenRejectedCallback
 
 
 class CowayClient(CowayControlClient):
@@ -27,8 +27,15 @@ class CowayClient(CowayControlClient):
         *,
         session: ClientSession | None = None,
         timezone: str | None = None,
+        on_token_rejected: TokenRejectedCallback | None = None,
     ) -> Self:
-        """Use a host-managed access token without submitting a password."""
+        """Use a host-managed access token without submitting a password.
+
+        When Coway refuses a provider token, ``on_token_rejected`` receives
+        it before the provider is asked again, so the host can force a
+        refresh instead of handing back the same cached token.
+        """
         client = cls("", "", session=session, timezone=timezone)
         client._token_provider = provider
+        client._on_token_rejected = on_token_rejected
         return client

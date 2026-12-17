@@ -28,12 +28,15 @@ def _decode_embedded_json(raw: str) -> dict[str, Any]:
         raw.replace('\\"', '"').replace("\\\\", "\\"),
         raw.replace("\\", ""),
     )
+    decoded: Any = None
     for candidate in candidates[:-1]:
         with contextlib.suppress(json.JSONDecodeError):
-            data: dict[str, Any] = json.loads(candidate)
-            return data
-    data = json.loads(candidates[-1])
-    return data
+            decoded = json.loads(candidate)
+            break
+    else:
+        decoded = json.loads(candidates[-1])
+    # Anything but an object carries no purifier data.
+    return decoded if isinstance(decoded, dict) else {}
 
 
 def parse_purifier_html(html: str, nick_name: str) -> dict[str, Any] | None:
