@@ -24,7 +24,12 @@ class TokenRejected(AuthError):
     The client recovers from this on its own by logging in again and
     retrying once, so callers normally never see it. It subclasses
     ``AuthError`` for code that calls the low-level request helpers.
+    ``token`` is the rejected access token when the request carried one.
     """
+
+    def __init__(self, message: str = "Coway rejected the access token") -> None:
+        super().__init__(message)
+        self.token: str | None = None
 
 
 class PasswordExpired(CowayError):

@@ -6,7 +6,13 @@ import pytest
 from aiohttp import ClientConnectionError, ClientPayloadError
 
 from pycoway.constants import ErrorMessages
-from pycoway.exceptions import AuthError, CowayConnectionError, CowayError, ServerMaintenance
+from pycoway.exceptions import (
+    AuthError,
+    CowayConnectionError,
+    CowayError,
+    ServerMaintenance,
+    TokenRejected,
+)
 from pycoway.transport.http import CowayHttpClient
 from tests.fakes import FakeResponse
 
@@ -42,7 +48,8 @@ class TestResponse:
 
     async def test_error_key_invalid_refresh(self):
         resp = _mock_response(json_data={"error": {"message": ErrorMessages.INVALID_REFRESH_TOKEN}})
-        with pytest.raises(AuthError):
+        # A token problem that recovery can fix; still an AuthError subclass.
+        with pytest.raises(TokenRejected):
             await CowayHttpClient._response(resp)
 
     async def test_error_key_generic(self):

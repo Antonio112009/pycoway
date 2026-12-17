@@ -67,7 +67,6 @@ class Endpoint(StrEnum):
     IOT_BASE_URI = "https://iocareapi.iot.coway.com/api/v1"
     IOT_USER_DEVICES = "/com/user-devices"
     IOT_DEVICE_CONTROL = "/com/devices"  # /{id}/control
-    IOT_DEVICE_CONN = "/com/devices-conn"
     IOT_AIR_HOME = "/air/devices"  # /{id}/home or /{id}/filter-info
 
 
@@ -76,7 +75,6 @@ class TrCode(StrEnum):
 
     USER_DEVICES = "CWIG0304"
     DEVICE_CONTROL = "CWIG0602"
-    DEVICE_CONN = "CWIG0607"
     AIR_HOME = "CWIA0120"
     CONTROL_DEVICE = "CWIG0603"
 

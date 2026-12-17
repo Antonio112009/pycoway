@@ -327,7 +327,11 @@ inspect model-specific modes and lighting before issuing commands.
 
 Hosts managing their own token lifecycle can use
 CowayClient.from_token_provider(get_valid_token, session=session, timezone="UTC").
-Pass an async callable returning a current bearer token. This adapter does
+Pass an async callable returning a current bearer token. If Coway refuses
+that token, the client logs in again once. Pass
+`on_token_rejected=async_callback` to be told which token was refused before
+the provider is asked again, so the host can force a refresh instead of
+returning the same cached value. This adapter does
 not register an application or grant access. Coway device authorization is
 pending provider documentation. Password login remains available.
 

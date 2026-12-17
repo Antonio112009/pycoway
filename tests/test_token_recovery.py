@@ -94,7 +94,9 @@ class TestPollRecovery:
         async def rejected_then_ok():
             if client._get_purifiers_data.await_count == 1:
                 client.access_token = "acc-new"  # another caller logged in meanwhile
-                raise TokenRejected("expired")
+                exc = TokenRejected("expired")
+                exc.token = "acc-old"  # the transport records the token it sent
+                raise exc
             return "data"
 
         client._get_purifiers_data = AsyncMock(side_effect=rejected_then_ok)
@@ -133,7 +135,7 @@ class TestControlRecovery:
 
     async def test_invalid_prefilter_value_sends_nothing(self, fake_session):
         client = _client(fake_session)
-        with pytest.raises(CowayError, match="Invalid prefilter value"):
+        with pytest.raises(ValueError, match="pre-filter wash frequency"):
             await PurifierDevice(client, ATTR).set_prefilter_cycle(5)  # type: ignore[arg-type]
         assert fake_session.calls == []
 
