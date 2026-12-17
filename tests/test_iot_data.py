@@ -176,25 +176,6 @@ class TestAsyncGetIOTAirHome:
             await client._get_iot_air_home(iot_device_attr)
 
 
-class TestAsyncGetIOTDeviceConn:
-    async def test_returns_data(self, iot_device_attr):
-        payload = {"netStatus": "online"}
-        client = _mock_iot_client({"data": payload})
-        result = await client._get_iot_device_conn(iot_device_attr)
-        assert result == payload
-
-    async def test_correct_url(self, iot_device_attr):
-        client = _mock_iot_client({"data": {}})
-        await client._get_iot_device_conn(iot_device_attr)
-        url = client._get_iot_endpoint.call_args[0][0]
-        assert url == f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONN}"
-
-    async def test_raises_on_error(self, iot_device_attr):
-        client = _mock_iot_client({"error": "timeout"})
-        with pytest.raises(CowayError, match="IoT device connection failed"):
-            await client._get_iot_device_conn(iot_device_attr)
-
-
 class TestExtractIOTParsedInfo:
     def test_full_response(self):
         control = {

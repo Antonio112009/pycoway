@@ -17,7 +17,6 @@ from pycoway.constants import (
     get_timezone,
 )
 from pycoway.exceptions import (
-    AuthError,
     CowayConnectionError,
     CowayError,
     RateLimited,
@@ -31,6 +30,37 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _TOKEN_REJECTED = frozenset({ErrorMessages.BAD_TOKEN, ErrorMessages.EXPIRED_TOKEN})
+
+
+def response_data(response: dict[str, Any]) -> dict[str, Any]:
+    """Return the ``data`` object of an API response, or an empty dict.
+
+    Coway sometimes answers with ``"data": null`` or a non-object. Treating
+    that as empty keeps the failure inside the callers' ``CowayError``
+    handling instead of raising ``AttributeError`` mid-poll.
+    """
+    data = response.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def dict_rows(value: Any) -> list[dict[str, Any]]:
+    """Return the object rows of a list field; anything else is empty."""
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
+def _sent_token(headers: Any) -> str | None:
+    """Return the access token a request carried, if any."""
+    if not isinstance(headers, dict):
+        return None
+    for key, value in headers.items():
+        lowered = key.lower()
+        if lowered == "authorization" and isinstance(value, str):
+            return value.removeprefix("Bearer ")
+        if lowered == "accesstoken" and isinstance(value, str):
+            return value
+    return None
 
 
 class CowayHttpClient:
@@ -69,8 +99,12 @@ class CowayHttpClient:
 
     async def close(self) -> None:
         """Close the underlying HTTP session if we created it."""
-        if self._owns_session and self._session is not None and not self._session.closed:
-            await self._session.close()
+        if self._owns_session and self._session is not None:
+            if not self._session.closed:
+                await self._session.close()
+            # Let a later request open a fresh session instead of failing
+            # with "Session is closed".
+            self._session = None
 
     async def __aenter__(self) -> Self:
         return self
@@ -102,6 +136,12 @@ class CowayHttpClient:
                     )
                     raise RateLimited(retry_after=seconds)
                 yield resp
+        except TokenRejected as exc:
+            # Record which token was refused, so recovery can tell a stale
+            # token from one that a concurrent refresh already replaced.
+            if exc.token is None:
+                exc.token = _sent_token(kwargs.get("headers"))
+            raise
         except (ClientError, TimeoutError) as exc:
             # HTTP exceptions may include the full password form URL.
             detail = type(exc).__name__
@@ -231,7 +271,11 @@ class CowayHttpClient:
             error = response["error"]
             message = error.get("message") if isinstance(error, dict) else error
             if message == ErrorMessages.INVALID_REFRESH_TOKEN:
-                raise AuthError(f"Coway Auth error: Coway IoCare authentication failed: {message}")
+                # A token problem, not bad credentials: TokenRejected lets the
+                # caller log in again, and a failing login still raises AuthError.
+                raise TokenRejected(
+                    f"Coway Auth error: Coway IoCare authentication failed: {message}"
+                )
             raise CowayError(f"Coway error message: {message}")
         code = response.get("code")
         if code == "M1000":

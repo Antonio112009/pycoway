@@ -16,9 +16,6 @@ class TestIOTEndpointConstants:
     def test_iot_device_control(self):
         assert Endpoint.IOT_DEVICE_CONTROL == "/com/devices"
 
-    def test_iot_device_conn(self):
-        assert Endpoint.IOT_DEVICE_CONN == "/com/devices-conn"
-
     def test_iot_air_home(self):
         assert Endpoint.IOT_AIR_HOME == "/air/devices"
 

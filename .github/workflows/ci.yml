@@ -3,6 +3,13 @@ name: CI
 on:
   pull_request:
     branches: [main, development]
+  # Validate release commits on main, and catch new ruff, mypy or pytest
+  # releases weekly instead of in the next unrelated pull request.
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}

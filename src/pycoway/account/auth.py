@@ -24,7 +24,7 @@ from pycoway.exceptions import (
     ServerMaintenance,
     TokenRejected,
 )
-from pycoway.transport.http import CowayHttpClient
+from pycoway.transport.http import CowayHttpClient, dict_rows, response_data
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -56,6 +56,16 @@ class TokenProvider(Protocol):
     async def __call__(self) -> str: ...
 
 
+class TokenRejectedCallback(Protocol):
+    """Told which provider token Coway refused, before the provider is asked again.
+
+    The host should drop or force-refresh that token, so the next call to the
+    ``TokenProvider`` returns a new one instead of the same cached value.
+    """
+
+    async def __call__(self, token: str) -> None: ...
+
+
 class CowayAuthClient(CowayHttpClient):
     """Coway client with authentication and account setup."""
 
@@ -70,6 +80,7 @@ class CowayAuthClient(CowayHttpClient):
     ) -> None:
         super().__init__(session=session, timeout=timeout, timezone=timezone)
         self._token_provider: TokenProvider | None = None
+        self._on_token_rejected: TokenRejectedCallback | None = None
         self.username: str = username
         self.password: str = password
         self.skip_password_change: bool = skip_password_change
@@ -287,7 +298,7 @@ class CowayAuthClient(CowayHttpClient):
                 f"Failed fetching Coway access token: {response['error'].get('message')}"
             )
 
-        token_data = response.get("data", {})
+        token_data = response_data(response)
         access_token = token_data.get("accessToken")
         refresh_token = token_data.get("refreshToken")
         if access_token and refresh_token:
@@ -343,15 +354,19 @@ class CowayAuthClient(CowayHttpClient):
         ``CowayError``, since the credentials evidently work.
         """
 
-        rejected_token = self.access_token
         try:
             return await operation()
         except TokenRejected as exc:
             LOGGER.warning("Coway rejected the access token (%s); logging in again", exc)
+            # Compare against the token the failed request carried: the
+            # operation may itself have refreshed the token before sending.
+            rejected_token = exc.token if exc.token is not None else self.access_token
 
         async with self._token_lock:
             # A concurrent caller may already have replaced the token.
             if self.access_token == rejected_token:
+                if self._on_token_rejected is not None and rejected_token:
+                    await self._on_token_rejected(rejected_token)
                 await self._do_login()
 
         try:
@@ -391,7 +406,7 @@ class CowayAuthClient(CowayHttpClient):
             await self._do_login()
             return
 
-        token_data = response.get("data") or {}
+        token_data = response_data(response)
         self.access_token = token_data.get("accessToken")
         self.refresh_token = token_data.get("refreshToken")
         if self.access_token is None or self.refresh_token is None:
@@ -414,21 +429,21 @@ class CowayAuthClient(CowayHttpClient):
         LOGGER.debug("Getting country code")
         response = await self._get_endpoint(endpoint=endpoint, headers=headers, params=None)
 
-        if "data" in response:
-            if "maintainInfos" in response["data"]:
-                raise ServerMaintenance("Coway Servers are undergoing maintenance.")
-            member_info = response["data"].get("memberInfo", {})
-            country_code = member_info.get("countryCode")
-            if country_code is not None:
-                return str(country_code)
-            raise CowayError("Failed to get country code.")
-
         if "error" in response:
             raise CowayError(
                 f"Failed to get country code associated with account. {response['error']}"
             )
+        if "data" not in response:
+            raise CowayError("Unexpected response getting country code.")
 
-        raise CowayError("Unexpected response getting country code.")
+        data = response_data(response)
+        if "maintainInfos" in data:
+            raise ServerMaintenance("Coway Servers are undergoing maintenance.")
+        member_info = data.get("memberInfo")
+        country_code = member_info.get("countryCode") if isinstance(member_info, dict) else None
+        if country_code is not None:
+            return str(country_code)
+        raise CowayError("Failed to get country code.")
 
     async def _get_places(self) -> list[dict[str, Any]]:
         """Fetch all places (homes) associated with the account."""
@@ -449,8 +464,8 @@ class CowayAuthClient(CowayHttpClient):
         if "error" in response:
             raise CowayError(f"Failed to get places associated with account. {response['error']}")
 
-        places = response.get("data", {}).get("content")
+        places = response_data(response).get("content")
         if isinstance(places, list):
-            return places
+            return dict_rows(places)
 
         raise NoPlaces("No places found associated with the account.")

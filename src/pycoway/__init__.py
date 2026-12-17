@@ -1,7 +1,7 @@
 """Init file for pycoway."""
 
 from .__version__ import __version__
-from .account.auth import TokenProvider
+from .account.auth import TokenProvider, TokenRejectedCallback
 from .client import CowayClient
 from .constants import CommandCode, LightMode, SensorCode, SensorKey
 from .devices.capabilities import DeviceCapabilities, capabilities_for
@@ -43,5 +43,6 @@ __all__ = [
     "SensorKey",
     "ServerMaintenance",
     "TokenRejected",
+    "TokenRejectedCallback",
     "__version__",
 ]
