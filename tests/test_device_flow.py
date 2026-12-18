@@ -27,6 +27,7 @@ from pycoway import (
 from pycoway.account import device_flow
 from pycoway.constants import Endpoint, ErrorMessages
 from tests.fakes import DEFAULT_PLACE, PLACES_URL, USER_INFO_URL, FakeResponse, FakeSession
+from tests.test_auth_flow import TestPollRacingControlCommand
 
 CLIENT_ID = "test-client-id"
 DEVICE_AUTH_URL = "https://id.example.test/oidc/device_authorization"
@@ -71,6 +72,12 @@ def _token_body(access: str = "acc-1", refresh: str | None = "ref-1", **extra) -
 
 def _oauth_error(code: str, status: int = 400) -> FakeResponse:
     return FakeResponse(status=status, json_data={"error": code})
+
+
+def _rate_limited() -> FakeResponse:
+    response = FakeResponse(status=429, text="slow")
+    response.headers = {"Retry-After": "30"}
+    return response
 
 
 def _flow(session: FakeSession, **kwargs) -> CowayDeviceFlow:
@@ -288,6 +295,14 @@ class TestWaitForTokens:
         tokens = await flow.wait_for_tokens(AUTHORIZATION, sleep=_Sleeper())
         assert tokens.access_token == "acc-1"
 
+    async def test_rate_limit_slows_polling_down(self, fake_session):
+        flow = _flow(fake_session)
+        fake_session.add("post", TOKEN_URL, _rate_limited(), FakeResponse(json_data=_token_body()))
+        sleeper = _Sleeper()
+        tokens = await flow.wait_for_tokens(AUTHORIZATION, sleep=sleeper)
+        assert tokens.access_token == "acc-1"
+        assert sleeper.delays == [5, 10]
+
     async def test_cancellation_stops_the_wait(self, fake_session):
         flow = _flow(fake_session)
         fake_session.add("post", TOKEN_URL, _oauth_error("authorization_pending"))
@@ -356,9 +371,7 @@ class TestRefresh:
 
     async def test_rate_limit_does_not_end_the_session(self, fake_session):
         flow = _flow(fake_session)
-        limited = FakeResponse(status=429, text="slow")
-        limited.headers = {"Retry-After": "30"}
-        fake_session.add("post", TOKEN_URL, limited)
+        fake_session.add("post", TOKEN_URL, _rate_limited())
         with pytest.raises(RateLimited):
             await flow.refresh(_tokens())
 
@@ -479,6 +492,11 @@ class TestDeviceFlowAuth:
         auth = DeviceFlowAuth(_flow(fake_session), _tokens(valid_for=120))
         assert await auth() == "acc-old"
 
+    async def test_rate_limit_falls_back_to_a_still_valid_token(self, fake_session):
+        fake_session.add("post", TOKEN_URL, _rate_limited())
+        auth = DeviceFlowAuth(_flow(fake_session), _tokens(valid_for=120))
+        assert await auth() == "acc-old"
+
     async def test_network_failure_with_an_expired_token_raises(self, fake_session):
         fake_session.add("post", TOKEN_URL, ClientConnectionError("boom"))
         auth = DeviceFlowAuth(_flow(fake_session), _tokens(valid_for=-5))
@@ -591,3 +609,76 @@ class TestClient:
         client = CowayClient.from_device_flow(auth, session=fake_session, timezone="UTC")
         with pytest.raises(SessionExpired):
             await client.login()
+
+
+class TestPollThroughDevices:
+    """The call Home Assistant makes on every update: ``client.devices.refresh()``."""
+
+    CONTROL_URL = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/S1/control"
+
+    def _client(self, session: FakeSession, tokens: DeviceFlowTokens) -> tuple:
+        TestPollRacingControlCommand()._add_poll_routes(session)
+        session.add(
+            "get",
+            USER_INFO_URL,
+            FakeResponse(json_data={"data": {"memberInfo": {"countryCode": "GB"}}}),
+        )
+        session.add(
+            "get", PLACES_URL, FakeResponse(json_data={"data": {"content": [DEFAULT_PLACE]}})
+        )
+        session.add(
+            "get",
+            f"{Endpoint.BASE_URI}{Endpoint.PLACES}/p1/devices/S1/supplies",
+            FakeResponse(json_data={"data": {"suppliesList": []}}),
+        )
+        auth = DeviceFlowAuth(_flow(session), tokens)
+        return auth, CowayClient.from_device_flow(auth, session=session, timezone="UTC")
+
+    async def test_refused_token_is_refreshed_once_and_the_poll_succeeds(self, fake_session):
+        auth, client = self._client(fake_session, _tokens())
+        fake_session.add("post", TOKEN_URL, FakeResponse(json_data=_token_body("acc-2", "ref-2")))
+        fake_session.add(
+            "get",
+            self.CONTROL_URL,
+            FakeResponse(
+                status=401,
+                json_data={"code": "F1016", "message": ErrorMessages.TOKEN_AUTH_ERROR},
+            ),
+            FakeResponse(
+                json_data={"data": {"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}}
+            ),
+        )
+
+        snapshot = await client.devices.refresh()
+
+        assert list(snapshot.purifiers) == ["S1"]
+        assert snapshot.purifiers["S1"].is_on is True
+        assert len(fake_session.requests("post", TOKEN_URL)) == 1
+        assert auth.tokens.refresh_token == "ref-2"
+        sent = [
+            r["headers"]["authorization"] for r in fake_session.requests("get", self.CONTROL_URL)
+        ]
+        assert sent == ["Bearer acc-old", "Bearer acc-2"]
+        # The page with firmware and lux is never requested with this sign-in.
+        assert not [url for _, url, _ in fake_session.calls if "/product/" in url]
+
+    async def test_ended_session_surfaces_from_the_poll(self, fake_session):
+        _, client = self._client(fake_session, _tokens(valid_for=-1))
+        fake_session.add("post", TOKEN_URL, _oauth_error("invalid_grant"))
+        with pytest.raises(SessionExpired):
+            await client.devices.refresh()
+
+    async def test_session_ending_mid_poll_is_not_a_failed_device(self, fake_session):
+        _, client = self._client(fake_session, _tokens())
+        await client.login()
+        fake_session.add("post", TOKEN_URL, _oauth_error("invalid_grant"))
+        fake_session.add(
+            "get",
+            self.CONTROL_URL,
+            FakeResponse(
+                status=401,
+                json_data={"code": "F1016", "message": ErrorMessages.TOKEN_AUTH_ERROR},
+            ),
+        )
+        with pytest.raises(SessionExpired):
+            await client.devices.refresh()

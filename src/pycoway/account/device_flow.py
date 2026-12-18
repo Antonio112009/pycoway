@@ -30,6 +30,7 @@ from pycoway.exceptions import (
     AuthorizationExpired,
     CowayConnectionError,
     DeviceFlowError,
+    RateLimited,
     SessionExpired,
 )
 from pycoway.transport.http import CowayHttpClient
@@ -347,7 +348,8 @@ class CowayDeviceFlow:
         Raises ``AuthorizationDenied`` when the user declines and
         ``AuthorizationExpired`` when the code runs out first. Cancelling
         the task stops the polling. A network failure in between does not
-        end the wait: the next poll simply tries again.
+        end the wait: the next poll simply tries again, and a rate limit
+        slows the polling down like ``slow_down`` does.
         """
         endpoints = await self._endpoints()
         form = {
@@ -369,6 +371,10 @@ class CowayDeviceFlow:
                 status, body = await self._read("post", endpoints["token_endpoint"], data=form)
             except CowayConnectionError as exc:
                 LOGGER.debug("Coway ID poll failed (%s); trying again", exc)
+                continue
+            except RateLimited:
+                # Same meaning as slow_down: keep waiting, but poll less often.
+                interval += SLOW_DOWN_STEP
                 continue
             if status == 200:
                 return self._tokens(body, None)
@@ -483,8 +489,8 @@ class DeviceFlowAuth:
                 return tokens.access_token
             try:
                 return (await self._refresh_locked()).access_token
-            except CowayConnectionError:
-                # Coway ID is unreachable, but the token has not run out yet.
+            except CowayConnectionError, RateLimited:
+                # Coway ID cannot answer now, but the token has not run out yet.
                 if tokens.access_token and remaining > 0:
                     LOGGER.debug("Coway ID refresh failed; using the token that is still valid")
                     return tokens.access_token
