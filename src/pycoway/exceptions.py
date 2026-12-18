@@ -21,8 +21,8 @@ class AuthError(CowayError):
 class TokenRejected(AuthError):
     """Coway rejected the access token (expired or failed verification).
 
-    The client recovers from this on its own by logging in again and
-    retrying once, so callers normally never see it. It subclasses
+    The client recovers from this on its own by asking the token provider
+    for a new token and retrying once, so callers normally never see it. It subclasses
     ``AuthError`` for code that calls the low-level request helpers.
     ``token`` is the rejected access token when the request carried one.
     """
@@ -58,10 +58,6 @@ class AuthorizationDenied(DeviceFlowError):
 
 class AuthorizationExpired(DeviceFlowError):
     """The sign-in code ran out before the user approved it."""
-
-
-class PasswordExpired(CowayError):
-    """Coway API indicating password has expired."""
 
 
 class ServerMaintenance(CowayError):

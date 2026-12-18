@@ -2,28 +2,30 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from pycoway import PurifierDevice
 from pycoway.client import CowayClient
-from pycoway.constants import Endpoint, ErrorMessages
+from pycoway.constants import ErrorMessages
 from pycoway.devices.models import DeviceAttributes
 from pycoway.exceptions import AuthError, CowayError, TokenRejected
 from tests.fakes import (
     DEFAULT_PLACE,
-    LOGIN_ACTION_URL,
     PLACES_URL,
+    POLL_COMMAND_URL,
+    POLL_CONTROL_URL,
     FakeResponse,
     FakeSession,
-    add_login_routes,
+    FakeTokenProvider,
+    add_account_routes,
+    add_poll_routes,
 )
-from tests.test_auth_flow import TestPollRacingControlCommand
 
 EXPIRED = FakeResponse(status=401, json_data={"message": ErrorMessages.EXPIRED_TOKEN})
-CONTROL_URL = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/S1/control"
+# Coway sometimes refuses a token with a 200 status and an error body.
+REFUSED_WITH_200 = FakeResponse(json_data={"error": {"message": ErrorMessages.TOKEN_AUTH_ERROR}})
 CONTROL_OK = FakeResponse(
     json_data={"data": {"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}}
 )
@@ -38,100 +40,183 @@ ATTR = DeviceAttributes(
 )
 
 
-def _client(session: FakeSession) -> CowayClient:
-    """A client holding a token that looks valid for another hour."""
-    client = CowayClient("email@example.com", "password", session=session, timezone="UTC")
-    client.access_token = "acc-old"
-    client.refresh_token = "ref-old"
-    client.token_expiration = datetime.now(UTC) + timedelta(hours=1)
+class _Host:
+    """A host-side token store: a provider plus the rejection callback.
+
+    Being told about a rejected token makes the provider hand out
+    ``renewed`` from then on, the way a real host forces a refresh.
+    """
+
+    def __init__(self, token: str = "acc-old", renewed: str = "acc-new") -> None:
+        self.provider = FakeTokenProvider(token)
+        self.renewed = renewed
+        self.rejected: list[str] = []
+
+    async def token_rejected(self, token: str) -> None:
+        self.rejected.append(token)
+        self.provider.token = self.renewed
+
+
+def _client(session: FakeSession, host: _Host | None = None) -> CowayClient:
+    """A logged-in client. The account routes are deliberately not
+    registered, so a recovery that refetched the country code or the
+    places would fail on an unexpected request."""
+    host = host or _Host()
+    client = CowayClient(
+        host.provider, session=session, timezone="UTC", on_token_rejected=host.token_rejected
+    )
+    client.access_token = host.provider.token
     client.places = [DEFAULT_PLACE]
     return client
 
 
-def _poll_routes(session: FakeSession) -> None:
-    TestPollRacingControlCommand()._add_poll_routes(session)
-    add_login_routes(session)
-
-
 class TestPollRecovery:
-    async def test_rejected_token_logs_in_and_retries(self, fake_session, caplog):
-        _poll_routes(fake_session)
-        fake_session.add("get", CONTROL_URL, EXPIRED, CONTROL_OK)
-        client = _client(fake_session)
+    @pytest.mark.parametrize("refusal", [EXPIRED, REFUSED_WITH_200], ids=["401", "200-error"])
+    async def test_rejected_token_is_renewed_and_the_poll_retried(
+        self, fake_session, caplog, refusal
+    ):
+        add_poll_routes(fake_session)
+        fake_session.add("get", POLL_CONTROL_URL, refusal, CONTROL_OK)
+        host = _Host()
+        client = _client(fake_session, host)
 
         with caplog.at_level(logging.WARNING, logger="pycoway"):
             data = await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
         assert data.purifiers["S1"].is_on is True
-        assert client.access_token == "acc-1"
-        assert len(fake_session.requests("post", LOGIN_ACTION_URL)) == 1
+        assert client.access_token == "acc-new"
+        assert host.rejected == ["acc-old"]
+        sent = [
+            r["headers"]["authorization"] for r in fake_session.requests("get", POLL_CONTROL_URL)
+        ]
+        assert sent == ["Bearer acc-old", "Bearer acc-new"]
         assert "rejected the access token" in caplog.text
 
-    async def test_token_rejected_again_after_login_is_not_auth_error(self, fake_session):
-        _poll_routes(fake_session)
-        fake_session.add("get", CONTROL_URL, EXPIRED)
-        client = _client(fake_session)
+    async def test_token_rejected_again_after_renewal_is_not_auth_error(self, fake_session):
+        add_poll_routes(fake_session)
+        fake_session.add("get", POLL_CONTROL_URL, EXPIRED)
+        host = _Host()
+        client = _client(fake_session, host)
 
-        with pytest.raises(CowayError, match="again right after logging in") as info:
+        with pytest.raises(CowayError, match="again right after it was renewed") as info:
             await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
-        # Credentials work (the login succeeded), so this must not ask the
+        # The provider still hands out tokens, so this must not ask the
         # caller to re-authenticate.
         assert not isinstance(info.value, AuthError)
+        assert host.rejected == ["acc-old"]
+        assert len(fake_session.requests("get", POLL_CONTROL_URL)) == 2
 
-    async def test_bad_credentials_during_recovery_still_raise_auth_error(self):
-        client = CowayClient("email@example.com", "password", session=FakeSession())
+    async def test_recovery_without_a_callback_asks_the_provider_again(self, fake_session):
+        add_poll_routes(fake_session)
+        fake_session.add("get", POLL_CONTROL_URL, EXPIRED, CONTROL_OK)
+        provider = FakeTokenProvider("acc-old")
+        client = CowayClient(provider, session=fake_session, timezone="UTC")
+        client.access_token = "acc-old"
+        client.places = [DEFAULT_PLACE]
+
+        data = await asyncio.wait_for(client.devices.refresh(), timeout=5)
+
+        assert data.purifiers["S1"].is_on is True
+        # Same token both times: nothing told the provider to renew it.
+        sent = [
+            r["headers"]["authorization"] for r in fake_session.requests("get", POLL_CONTROL_URL)
+        ]
+        assert sent == ["Bearer acc-old", "Bearer acc-old"]
+
+    async def test_provider_failure_during_recovery_still_raises_auth_error(self):
+        provider = AsyncMock(side_effect=AuthError("signed out"))
+        client = CowayClient(provider, session=FakeSession())
+        client.access_token = "acc-old"
         client._get_purifiers_data = AsyncMock(side_effect=TokenRejected("expired"))
-        client._do_login = AsyncMock(side_effect=AuthError("bad password"))
 
-        with pytest.raises(AuthError, match="bad password"):
+        with pytest.raises(AuthError, match="signed out"):
             await client.devices.refresh()
+        provider.assert_awaited_once_with()
 
-    async def test_token_replaced_concurrently_skips_login(self):
-        client = CowayClient("email@example.com", "password", session=FakeSession())
+    async def test_token_replaced_concurrently_skips_the_callback(self):
+        provider = AsyncMock(return_value="acc-other")
+        rejected = AsyncMock()
+        client = CowayClient(provider, session=FakeSession(), on_token_rejected=rejected)
         client.access_token = "acc-old"
 
         async def rejected_then_ok():
             if client._get_purifiers_data.await_count == 1:
-                client.access_token = "acc-new"  # another caller logged in meanwhile
+                client.access_token = "acc-new"  # another caller renewed it meanwhile
                 exc = TokenRejected("expired")
                 exc.token = "acc-old"  # the transport records the token it sent
                 raise exc
             return "data"
 
         client._get_purifiers_data = AsyncMock(side_effect=rejected_then_ok)
-        client._do_login = AsyncMock()
 
         assert await client.devices.refresh() == "data"
-        client._do_login.assert_not_awaited()
+        rejected.assert_not_awaited()
+        provider.assert_not_awaited()
+        assert client.access_token == "acc-new"
+
+    async def test_rejection_without_a_known_token_skips_the_callback(self):
+        provider = AsyncMock(return_value="acc-new")
+        rejected = AsyncMock()
+        client = CowayClient(provider, session=FakeSession(), on_token_rejected=rejected)
+        operation = AsyncMock(side_effect=[TokenRejected("expired"), "data"])
+
+        assert await client._with_token_recovery(operation) == "data"
+
+        # The client never held a token, so there is nothing to report.
+        rejected.assert_not_awaited()
+        provider.assert_awaited_once_with()
+        assert client.access_token == "acc-new"
 
 
 class TestControlRecovery:
-    async def test_control_command_retries_after_login(self, fake_session):
-        add_login_routes(fake_session)
-        control_url = f"{PLACES_URL}/p1/devices/S1/control-status"
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            pytest.param(EXPIRED, id="401"),
+            pytest.param(REFUSED_WITH_200, id="200-error"),
+        ],
+    )
+    async def test_control_command_retries_with_the_renewed_token(self, fake_session, refusal):
         ok = FakeResponse(json_data={"code": "S1000", "message": "OK"})
-        fake_session.add("post", control_url, EXPIRED, ok)
-        client = _client(fake_session)
+        fake_session.add("post", POLL_COMMAND_URL, refusal, ok)
+        host = _Host()
+        client = _client(fake_session, host)
 
         await asyncio.wait_for(PurifierDevice(client, ATTR).set_power(True), timeout=5)
 
-        sent = fake_session.requests("post", control_url)
+        sent = fake_session.requests("post", POLL_COMMAND_URL)
         assert [c["headers"]["authorization"] for c in sent] == [
             "Bearer acc-old",
-            "Bearer acc-1",
+            "Bearer acc-new",
         ]
+        assert host.rejected == ["acc-old"]
 
-    async def test_prefilter_retries_after_login(self, fake_session):
-        add_login_routes(fake_session)
+    async def test_control_command_rejected_twice_raises(self, fake_session):
+        fake_session.add("post", POLL_COMMAND_URL, EXPIRED)
+        client = _client(fake_session)
+
+        with pytest.raises(CowayError, match="again right after it was renewed") as info:
+            await asyncio.wait_for(PurifierDevice(client, ATTR).set_power(True), timeout=5)
+
+        assert not isinstance(info.value, AuthError)
+        assert len(fake_session.requests("post", POLL_COMMAND_URL)) == 2
+
+    async def test_prefilter_retries_with_the_renewed_token(self, fake_session):
         url = f"{PLACES_URL}/p1/devices/S1/control-param"
         ok = FakeResponse(json_data={"code": "S1000", "message": "OK"})
         fake_session.add("post", url, EXPIRED, ok)
-        client = _client(fake_session)
+        host = _Host()
+        client = _client(fake_session, host)
 
         await asyncio.wait_for(PurifierDevice(client, ATTR).set_prefilter_cycle(3), timeout=5)
 
-        assert len(fake_session.requests("post", url)) == 2
+        sent = fake_session.requests("post", url)
+        assert [c["headers"]["authorization"] for c in sent] == [
+            "Bearer acc-old",
+            "Bearer acc-new",
+        ]
+        assert host.rejected == ["acc-old"]
 
     async def test_invalid_prefilter_value_sends_nothing(self, fake_session):
         client = _client(fake_session)
@@ -140,45 +225,47 @@ class TestControlRecovery:
         assert fake_session.calls == []
 
 
-class TestClockAndTimezone:
-    async def test_token_expiration_is_utc(self, fake_session):
-        add_login_routes(fake_session)
-        client = CowayClient("email@example.com", "password", session=fake_session)
-        await asyncio.wait_for(client.login(), timeout=5)
-        assert client.token_expiration is not None
-        assert client.token_expiration.tzinfo is UTC
-
+class TestTimezone:
     async def test_configured_timezone_skips_detection(self, fake_session):
-        add_login_routes(fake_session)
-        html_url = f"{Endpoint.PURIFIER_HTML_BASE}/p1/product/MODEL"
-        fake_session.add("get", html_url, FakeResponse(content_type="text/html", text="<html/>"))
-        client = CowayClient(
-            "email@example.com", "password", session=fake_session, timezone="Europe/London"
-        )
+        add_account_routes(fake_session)
+        client = CowayClient(FakeTokenProvider(), session=fake_session, timezone="Europe/London")
         with patch("pycoway.transport.http.get_timezone") as detect:
             await asyncio.wait_for(client.login(), timeout=5)
-            await client._get_purifier_html("Bedroom", "S1", "MODEL", "p1")
 
         detect.assert_not_called()
         (places_call,) = fake_session.requests("get", PLACES_URL)
         assert places_call["params"]["timezoneId"] == "Europe/London"
-        (html_call,) = fake_session.requests("get", html_url)
-        assert html_call["headers"]["timezoneid"] == "Europe/London"
 
-    async def test_timezone_detected_when_not_configured(self):
-        client = CowayClient("email@example.com", "password")
+    async def test_detected_timezone_is_sent_when_not_configured(self, fake_session):
+        add_account_routes(fake_session)
+        client = CowayClient(FakeTokenProvider(), session=fake_session)
         with patch("pycoway.transport.http.get_timezone", return_value="Asia/Seoul"):
             assert client._timezone_id() == "Asia/Seoul"
+            await asyncio.wait_for(client.login(), timeout=5)
+
+        (places_call,) = fake_session.requests("get", PLACES_URL)
+        assert places_call["params"]["timezoneId"] == "Asia/Seoul"
 
 
-class TestLogsWithoutEmail:
-    async def test_login_and_poll_logs_never_contain_the_email(self, fake_session, caplog):
-        _poll_routes(fake_session)
-        fake_session.add("get", CONTROL_URL, EXPIRED, CONTROL_OK)
-        client = _client(fake_session)
+class TestLogsWithoutSecrets:
+    async def test_login_poll_and_recovery_logs_never_contain_a_token(self, fake_session, caplog):
+        add_account_routes(fake_session)
+        add_poll_routes(fake_session)
+        fake_session.add("get", POLL_CONTROL_URL, EXPIRED, CONTROL_OK)
+        host = _Host("acc-old", "acc-new")
+        client = CowayClient(
+            host.provider,
+            session=fake_session,
+            timezone="UTC",
+            on_token_rejected=host.token_rejected,
+        )
 
         with caplog.at_level(logging.DEBUG, logger="pycoway"):
+            await asyncio.wait_for(client.login(), timeout=5)
             await asyncio.wait_for(client.devices.refresh(), timeout=5)
 
-        assert caplog.records
-        assert "email@example.com" not in caplog.text
+        # The span really covered a login and a recovery.
+        assert host.rejected == ["acc-old"]
+        assert "rejected the access token" in caplog.text
+        assert "acc-old" not in caplog.text
+        assert "acc-new" not in caplog.text

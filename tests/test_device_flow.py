@@ -26,8 +26,14 @@ from pycoway import (
 )
 from pycoway.account import device_flow
 from pycoway.constants import Endpoint, ErrorMessages
-from tests.fakes import DEFAULT_PLACE, PLACES_URL, USER_INFO_URL, FakeResponse, FakeSession
-from tests.test_auth_flow import TestPollRacingControlCommand
+from tests.fakes import (
+    DEFAULT_PLACE,
+    USER_INFO_URL,
+    FakeResponse,
+    FakeSession,
+    add_account_routes,
+    add_poll_routes,
+)
 
 CLIENT_ID = "test-client-id"
 DEVICE_AUTH_URL = "https://id.example.test/oidc/device_authorization"
@@ -533,18 +539,8 @@ class TestDeviceFlowAuth:
 
 
 class TestClient:
-    def _account_routes(self, session: FakeSession) -> None:
-        session.add(
-            "get",
-            USER_INFO_URL,
-            FakeResponse(json_data={"data": {"memberInfo": {"countryCode": "GB"}}}),
-        )
-        session.add(
-            "get", PLACES_URL, FakeResponse(json_data={"data": {"content": [DEFAULT_PLACE]}})
-        )
-
     async def test_login_uses_the_device_flow_token(self, fake_session):
-        self._account_routes(fake_session)
+        add_account_routes(fake_session)
         auth = DeviceFlowAuth(_flow(fake_session), _tokens())
         client = CowayClient.from_device_flow(auth, session=fake_session, timezone="UTC")
 
@@ -560,7 +556,7 @@ class TestClient:
     async def test_refused_token_is_refreshed_and_the_request_retried(
         self, fake_session, message, caplog
     ):
-        self._account_routes(fake_session)
+        add_account_routes(fake_session)
         fake_session.add("post", TOKEN_URL, FakeResponse(json_data=_token_body("acc-2", "ref-2")))
         url = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_USER_DEVICES}"
         fake_session.add(
@@ -617,20 +613,8 @@ class TestPollThroughDevices:
     CONTROL_URL = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/S1/control"
 
     def _client(self, session: FakeSession, tokens: DeviceFlowTokens) -> tuple:
-        TestPollRacingControlCommand()._add_poll_routes(session)
-        session.add(
-            "get",
-            USER_INFO_URL,
-            FakeResponse(json_data={"data": {"memberInfo": {"countryCode": "GB"}}}),
-        )
-        session.add(
-            "get", PLACES_URL, FakeResponse(json_data={"data": {"content": [DEFAULT_PLACE]}})
-        )
-        session.add(
-            "get",
-            f"{Endpoint.BASE_URI}{Endpoint.PLACES}/p1/devices/S1/supplies",
-            FakeResponse(json_data={"data": {"suppliesList": []}}),
-        )
+        add_poll_routes(session)
+        add_account_routes(session)
         auth = DeviceFlowAuth(_flow(session), tokens)
         return auth, CowayClient.from_device_flow(auth, session=session, timezone="UTC")
 

@@ -13,22 +13,18 @@ from pycoway.constants import (
     TIMEOUT,
     Endpoint,
     Header,
-    SensorCode,
     TrCode,
 )
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, PurifierData
 from pycoway.devices.parser import (
     build_filter_dict,
     build_purifier,
-    extract_html_supplements,
     extract_iot_parsed_info,
-    parse_purifier_html,
 )
 from pycoway.exceptions import (
     AuthError,
     CowayError,
     NoPurifiers,
-    PasswordExpired,
     RateLimited,
     ServerMaintenance,
 )
@@ -39,9 +35,11 @@ if TYPE_CHECKING:
 
     from aiohttp import ClientSession
 
+    from pycoway.account.auth import TokenProvider, TokenRejectedCallback
+
 LOGGER = logging.getLogger(__name__)
 
-ACCOUNT_ERRORS = (AuthError, PasswordExpired, RateLimited, ServerMaintenance)
+ACCOUNT_ERRORS = (AuthError, RateLimited, ServerMaintenance)
 FILTER_CACHE_SECONDS = 600
 IOT_DEVICES_CACHE_INTERVAL = 3600  # seconds — discovery fields rarely change
 
@@ -80,20 +78,19 @@ class CowayDataClient(CowayMaintenanceClient):
 
     def __init__(
         self,
-        username: str,
-        password: str,
+        token_provider: TokenProvider,
+        *,
         session: ClientSession | None = None,
         timeout: int = TIMEOUT,
-        skip_password_change: bool = False,
         timezone: str | None = None,
+        on_token_rejected: TokenRejectedCallback | None = None,
     ) -> None:
         super().__init__(
-            username=username,
-            password=password,
+            token_provider,
             session=session,
             timeout=timeout,
-            skip_password_change=skip_password_change,
             timezone=timezone,
+            on_token_rejected=on_token_rejected,
         )
         self._filters: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
         self._iot_devices_by_barcode: dict[str, dict[str, Any]] | None = None
@@ -132,7 +129,7 @@ class CowayDataClient(CowayMaintenanceClient):
                 places.append(place)
 
         # A rejected token propagates as TokenRejected: the public entry
-        # points wrap this in _with_token_recovery, which logs in once.
+        # points wrap this in _with_token_recovery, which renews the token once.
         results = await asyncio.gather(
             *(self._fetch_place_devices(place, headers, params) for place in places),
             return_exceptions=True,
@@ -154,7 +151,7 @@ class CowayDataClient(CowayMaintenanceClient):
                 "No purifiers found for any IoCare+ places associated with the account."
             )
 
-        # Fetch IoT device list for fields the legacy discovery doesn't return.
+        # Fetch IoT device list for fields the place listing doesn't return.
         iot_by_barcode = await self._get_iot_devices_by_barcode()
         for dev in purifiers:
             serial = dev.get("deviceSerial") or dev.get("barcode", "")
@@ -191,8 +188,8 @@ class CowayDataClient(CowayMaintenanceClient):
             LOGGER.warning("Could not fetch the Coway maintenance notice")
 
         # All per-device fetches are independent, so build every purifier
-        # concurrently. Token checks are serialised by the auth lock, so a
-        # refresh that becomes due mid-batch happens exactly once.
+        # concurrently. Token checks are serialised by the auth lock, and the
+        # provider decides whether a refresh is due.
         results = await asyncio.gather(
             *(self._build_purifier_from_device(self._build_device_attr(dev)) for dev in purifiers),
             return_exceptions=True,
@@ -244,39 +241,30 @@ class CowayDataClient(CowayMaintenanceClient):
         serial = attr.device_id
         if not serial:
             raise CowayError(f"Purifier {nick} has neither a serial number nor a barcode.")
-        model_code = attr.html_model_code or attr.code or ""
         place_id = str(attr.place_id or "")
 
-        # IoT JSON API (status + air quality), HTML scrape (MCU/lux), and
-        # legacy filter data are independent — fetch them in parallel.
+        # IoT JSON API (status + air quality) and the supplies list are
+        # independent, so fetch them in parallel.
         # Drain all requests before token recovery so no stale work remains
         # in flight when the next attempt starts.
         results = await asyncio.gather(
             self._get_iot_device_control(attr),
             self._optional(self._get_iot_air_home(attr), {}),
-            self._fetch_html_supplements(nick, serial, model_code, place_id),
             self._optional(self._filter_snapshot(place_id, serial, nick or serial), []),
             return_exceptions=True,
         )
         for result in results:
             if isinstance(result, ACCOUNT_ERRORS):
                 raise result
-        control_data, air_data, supplements, filter_info = results
+        control_data, air_data, filter_info = results
         if isinstance(control_data, BaseException):
             raise control_data
         if isinstance(air_data, BaseException):
             raise air_data
-        if isinstance(supplements, BaseException):
-            raise supplements
         if isinstance(filter_info, BaseException):
             raise filter_info
 
         parsed_info = extract_iot_parsed_info(control_data, air_data, {})
-        if supplements:
-            if supplements["mcu_version"]:
-                parsed_info["mcu_info"] = {"currentMcuVer": supplements["mcu_version"]}
-            if supplements["lux"] is not None:
-                parsed_info["sensor_info"][SensorCode.LUX] = supplements["lux"]
 
         # Supplies can be empty or incomplete. Preserve valid air/home readings.
         for key, details in build_filter_dict(filter_info).items():
@@ -286,30 +274,6 @@ class CowayDataClient(CowayMaintenanceClient):
         purifier = build_purifier(replace(attr), parsed_info, raw_filters=filter_info)
         return purifier
 
-    async def _fetch_html_supplements(
-        self, nick: str | None, serial: str, model_code: str, place_id: str
-    ) -> dict[str, Any] | None:
-        """Fetch MCU version + lux from the HTML page; None on failure.
-
-        These two data points are supplemental, so a failed scrape must
-        not fail the whole update. Transport failures surface as
-        ``CowayConnectionError``, which is a ``CowayError``.
-        """
-
-        if self._token_provider is not None:
-            return None
-        try:
-            html = await self._get_purifier_html(nick, serial, model_code, place_id)
-            purifier_info = parse_purifier_html(html, nick or serial)
-        except ACCOUNT_ERRORS:
-            raise
-        except CowayError:
-            LOGGER.debug("HTML supplement unavailable, skipping MCU/lux")
-            return None
-        if purifier_info is None:
-            return None
-        return extract_html_supplements(purifier_info)
-
     async def _fetch_filter_status(
         self, place_id: str, serial: str, name: str
     ) -> list[dict[str, Any]]:
@@ -317,8 +281,7 @@ class CowayDataClient(CowayMaintenanceClient):
 
         await self._check_token()
 
-        base = Endpoint.BASE_URI if self._token_provider is not None else Endpoint.SECONDARY_BASE
-        url = f"{base}{Endpoint.PLACES}/{place_id}/devices/{serial}/supplies"
+        url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/{place_id}/devices/{serial}/supplies"
         headers = {
             "region": "NUS",
             "accept": "application/json, text/plain, */*",
@@ -330,9 +293,6 @@ class CowayDataClient(CowayMaintenanceClient):
             "membershipYn": "N",
             "langCd": Header.ACCEPT_LANG,
         }
-
-        if self._token_provider is None:
-            params["membershipType"] = ""
         response = await self._get_endpoint(url, headers, params)
         if "error" in response:
             raise CowayError(
@@ -393,7 +353,6 @@ class CowayDataClient(CowayMaintenanceClient):
             model=None,
             model_code=dev.get("productModel") or dev.get("dvcModel"),
             code=dev.get("prodType"),
-            html_model_code=dev.get("modelCode"),
             name=dev.get("dvcNick"),
             product_name=dev.get("prodName"),
             place_id=dev.get("placeId"),

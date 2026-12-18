@@ -41,12 +41,10 @@ def sample_parsed_info() -> dict:
             "modelCode": "MC-250S",
             "prodName": "Airmega 250S",
         },
-        "mcu_info": {"currentMcuVer": "2.0.1"},
         "network_info": {"wifiConnected": True},
         "sensor_info": {
             "0001": 15,
             "0002": 25,
-            "0007": 300,
             "0011": 20,
             "0012": 30,
             "0013": 40,

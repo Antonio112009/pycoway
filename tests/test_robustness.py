@@ -1,6 +1,5 @@
 """Malformed payloads, token bookkeeping and session reuse."""
 
-from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,10 +7,9 @@ import pytest
 from pycoway.client import CowayClient
 from pycoway.constants import Endpoint, ErrorMessages
 from pycoway.devices.models import DeviceAttributes
-from pycoway.devices.parser import _decode_embedded_json, parse_purifier_html
 from pycoway.exceptions import CowayError, NoPlaces, TokenRejected
 from pycoway.transport.http import dict_rows, response_data
-from tests.fakes import FakeResponse, FakeSession
+from tests.fakes import FakeResponse, FakeSession, FakeTokenProvider
 
 ATTR = DeviceAttributes(
     device_id="S1",
@@ -25,11 +23,8 @@ ATTR = DeviceAttributes(
 
 
 def _client(session: FakeSession | None = None) -> CowayClient:
-    client = CowayClient("email@example.com", "password", session=session, timezone="UTC")
+    client = CowayClient(FakeTokenProvider("acc-old"), session=session, timezone="UTC")
     client.access_token = "acc-old"
-    client.refresh_token = "ref-old"
-    client.token_expiration = datetime.now(UTC) + timedelta(hours=1)
-    client.check_token = False
     return client
 
 
@@ -92,11 +87,6 @@ class TestNullData:
         await client.async_server_maintenance_notice()
         assert client.server_maintenance is None
 
-    def test_embedded_json_array_is_empty(self):
-        assert _decode_embedded_json("[1, 2]") == {}
-        html = '<script>var x = "sensorInfo"; [{"children": []}]</script>'
-        assert parse_purifier_html(html, "Bedroom") is None
-
 
 class TestTokenBookkeeping:
     async def test_rejection_records_the_sent_token(self):
@@ -110,8 +100,11 @@ class TestTokenBookkeeping:
             await client._get_iot_endpoint(url)
         assert info.value.token == "acc-old"
 
-    async def test_token_refreshed_inside_operation_still_logs_in(self):
-        client = _client()
+    async def test_token_refreshed_inside_operation_is_still_renewed(self):
+        provider = AsyncMock(return_value="acc-newer")
+        rejected = AsyncMock()
+        client = CowayClient(provider, on_token_rejected=rejected)
+        client.access_token = "acc-old"
 
         async def refresh_then_reject():
             if operation.await_count == 1:
@@ -122,14 +115,16 @@ class TestTokenBookkeeping:
             return "data"
 
         operation = AsyncMock(side_effect=refresh_then_reject)
-        client._do_login = AsyncMock()
 
         assert await client._with_token_recovery(operation) == "data"
-        client._do_login.assert_awaited_once()
+        # The rejected token is the one the request carried, not the one
+        # the client held when the operation started.
+        rejected.assert_awaited_once_with("acc-new")
+        provider.assert_awaited_once_with()
+        assert client.access_token == "acc-newer"
 
     async def test_provider_hears_about_rejected_token(self):
-        tokens = iter(["tok-1", "tok-2"])
-        provider = AsyncMock(side_effect=lambda: next(tokens))
+        provider = AsyncMock(return_value="tok-2")
         rejected = AsyncMock()
         client = CowayClient.from_token_provider(provider, on_token_rejected=rejected)
         client.access_token = "tok-1"
@@ -142,11 +137,15 @@ class TestTokenBookkeeping:
             return "data"
 
         operation = AsyncMock(side_effect=reject_once)
-        client._do_login = AsyncMock()
+        order = AsyncMock()
+        order.attach_mock(rejected, "rejected")
+        order.attach_mock(provider, "provider")
 
         assert await client._with_token_recovery(operation) == "data"
         rejected.assert_awaited_once_with("tok-1")
-        client._do_login.assert_awaited_once()
+        # The host is told first, then asked for a token, exactly once.
+        assert [call[0] for call in order.mock_calls] == ["rejected", "provider"]
+        assert client.access_token == "tok-2"
 
     async def test_rejected_place_fetch_is_left_to_recovery(self):
         client = _client()
@@ -162,7 +161,7 @@ class TestTokenBookkeeping:
 
 class TestSessionReuse:
     async def test_owned_session_reopens_after_close(self):
-        client = CowayClient("email@example.com", "password")
+        client = CowayClient(FakeTokenProvider())
         first = client._ensure_session()
         await client.close()
         assert first.closed
@@ -172,6 +171,6 @@ class TestSessionReuse:
 
     async def test_shared_session_is_left_alone(self):
         session = FakeSession()
-        client = CowayClient("email@example.com", "password", session=session)
+        client = CowayClient(FakeTokenProvider(), session=session)
         await client.close()
         assert client._ensure_session() is session

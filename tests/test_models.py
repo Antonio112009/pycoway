@@ -148,7 +148,6 @@ class TestCowayPurifier:
         attr = DeviceAttributes("D1", "M", "MC", "C", "N", "P", "PL")
         purifier = CowayPurifier(
             device_attr=attr,
-            mcu_version="2.0.1",
             network_status=True,
             is_on=True,
             auto_mode=True,
@@ -170,7 +169,6 @@ class TestCowayPurifier:
             carbon_dioxide=450,
             volatile_organic_compounds=10,
             air_quality_index=50,
-            lux_sensor=300,
             pre_filter_change_frequency=112,
             smart_mode_sensitivity=3,
             filters=None,
@@ -186,7 +184,6 @@ class TestPurifierData:
         attr = DeviceAttributes("D1", "M", "MC", "C", "N", "P", "PL")
         purifier = CowayPurifier(
             device_attr=attr,
-            mcu_version=None,
             network_status=None,
             is_on=None,
             auto_mode=None,
@@ -208,7 +205,6 @@ class TestPurifierData:
             carbon_dioxide=None,
             volatile_organic_compounds=None,
             air_quality_index=None,
-            lux_sensor=None,
             pre_filter_change_frequency=None,
             smart_mode_sensitivity=None,
             filters=None,

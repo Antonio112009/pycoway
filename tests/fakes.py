@@ -1,7 +1,7 @@
 """Minimal stand-ins for aiohttp's ``ClientSession`` and ``ClientResponse``.
 
-They let the real client code run end to end (OAuth login, token refresh,
-request wrapper, control commands) without a network. Third-party mocking
+They let the real client code run end to end (device flow, account setup,
+request wrapper, polls, control commands) without a network. Third-party mocking
 libraries keep breaking on aiohttp's private response constructor, so the
 fakes only implement the handful of attributes pycoway actually touches.
 """
@@ -9,22 +9,26 @@ fakes only implement the handful of attributes pycoway actually touches.
 import asyncio
 import inspect
 import json
-from http.cookies import SimpleCookie
 from typing import Any
-from unittest.mock import MagicMock
 
 from yarl import URL
 
-from pycoway.constants import Endpoint
+from pycoway.constants import CATEGORY_NAME, Endpoint
 
-LOGIN_ACTION_URL = "https://id.coway.com/login-actions/authenticate"
-PASSWORD_CHANGE_URL = "https://id.coway.com/login-actions/required-action"
-TOKEN_URL = f"{Endpoint.BASE_URI}{Endpoint.GET_TOKEN}"
-REFRESH_URL = f"{Endpoint.BASE_URI}{Endpoint.TOKEN_REFRESH}"
 USER_INFO_URL = f"{Endpoint.BASE_URI}{Endpoint.USER_INFO}"
 PLACES_URL = f"{Endpoint.BASE_URI}{Endpoint.PLACES}"
 
 DEFAULT_PLACE = {"placeId": "p1", "placeName": "Home", "deviceCnt": 1}
+POLL_DEVICE = {
+    "categoryName": CATEGORY_NAME,
+    "deviceSerial": "S1",
+    "dvcNick": "Bedroom",
+    "placeId": "p1",
+    "prodType": "02EUZ",
+}
+POLL_CONTROL_URL = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/S1/control"
+POLL_SUPPLIES_URL = f"{PLACES_URL}/p1/devices/S1/supplies"
+POLL_COMMAND_URL = f"{PLACES_URL}/p1/devices/S1/control-status"
 
 
 def _route_key(method: str, url: str) -> tuple[str, str]:
@@ -49,7 +53,6 @@ class FakeResponse:
         self.reason = reason
         self.content_type = content_type
         self.url = URL(url)
-        self.cookies = SimpleCookie()
         self._json = json_data
         self._text = text if text or json_data is None else json.dumps(json_data)
         self._read_error = read_error
@@ -103,7 +106,6 @@ class FakeSession:
     def __init__(self) -> None:
         self._routes: dict[tuple[str, str], list[Any]] = {}
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.cookie_jar = MagicMock()
         self.closed = False
 
     def add(self, method: str, url: str, *outcomes: Any) -> None:
@@ -135,59 +137,37 @@ class FakeSession:
         self.closed = True
 
 
-def html_page(body: str, title: str | None = None) -> FakeResponse:
-    """A text/html response, optionally with a ``<title>``."""
-    head = f"<head><title>{title}</title></head>" if title else ""
-    return FakeResponse(content_type="text/html", text=f"<html>{head}<body>{body}</body></html>")
+class FakeTokenProvider:
+    """An async token provider handing out whatever ``token`` currently holds.
 
-
-def redirect_bridge(code: str = "auth-code-1") -> FakeResponse:
-    """The empty redirect-bridge page Keycloak lands on after a successful login."""
-    return FakeResponse(
-        content_type="text/html",
-        text="<html><body></body></html>",
-        url=f"{Endpoint.REDIRECT_URL}?code={code}&session_state=s",
-    )
-
-
-def token_response(
-    access_token: str = "acc-1", refresh_token: str = "ref-1", expires_in: int = 3600
-) -> FakeResponse:
-    return FakeResponse(
-        json_data={
-            "data": {
-                "accessToken": access_token,
-                "refreshToken": refresh_token,
-                "expiresIn": expires_in,
-            }
-        }
-    )
-
-
-def add_login_routes(
-    session: FakeSession,
-    *,
-    places: list[dict[str, Any]] | None = None,
-    oauth_page_delay: float = 0.0,
-) -> None:
-    """Register the happy-path login flow on ``session``.
-
-    ``oauth_page_delay`` makes the first request of the flow yield to the
-    event loop, which is what lets concurrency tests observe other callers
-    queueing behind the token lock.
+    ``calls`` counts how often the client asked. ``delay`` makes each call
+    yield to the event loop, and ``max_in_flight`` records how many calls
+    ever overlapped, which is what lets concurrency tests prove the client
+    serialises them behind its token lock.
     """
-    login_form = html_page(f'<form id="kc-form-login" action="{LOGIN_ACTION_URL}"></form>')
-    if oauth_page_delay:
 
-        async def slow_login_form(**_: Any) -> FakeResponse:
-            await asyncio.sleep(oauth_page_delay)
-            return login_form
+    def __init__(self, token: str | None = "acc-1", *, delay: float = 0.0) -> None:
+        self.token = token
+        self.delay = delay
+        self.calls = 0
+        self.max_in_flight = 0
+        self._in_flight = 0
 
-        session.add("get", Endpoint.OAUTH_URL, slow_login_form)
-    else:
-        session.add("get", Endpoint.OAUTH_URL, login_form)
-    session.add("post", LOGIN_ACTION_URL, redirect_bridge())
-    session.add("post", TOKEN_URL, token_response())
+    async def __call__(self) -> str:
+        self.calls += 1
+        self._in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self._in_flight)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            # Tests set ``token`` to "" or None to model a broken provider.
+            return self.token  # type: ignore[return-value]
+        finally:
+            self._in_flight -= 1
+
+
+def add_account_routes(session: FakeSession, places: list[dict[str, Any]] | None = None) -> None:
+    """Register the account setup ``login()`` runs: the country code and places."""
     session.add(
         "get",
         USER_INFO_URL,
@@ -199,4 +179,40 @@ def add_login_routes(
         FakeResponse(
             json_data={"data": {"content": [DEFAULT_PLACE] if places is None else places}}
         ),
+    )
+
+
+def add_poll_routes(session: FakeSession) -> None:
+    """Register everything one poll of ``POLL_DEVICE`` and a power command request."""
+    iot = Endpoint.IOT_BASE_URI
+    session.add(
+        "get",
+        f"{PLACES_URL}/p1/devices",
+        FakeResponse(json_data={"data": {"content": [POLL_DEVICE]}}),
+    )
+    session.add(
+        "get",
+        f"{iot}{Endpoint.IOT_USER_DEVICES}",
+        FakeResponse(json_data={"data": {"deviceInfos": [{"barcode": "S1", "comType": "WIFI"}]}}),
+    )
+    session.add(
+        "get",
+        f"{Endpoint.BASE_URI}{Endpoint.NOTICES}",
+        FakeResponse(json_data={"data": {"content": []}}),
+    )
+    session.add(
+        "get",
+        POLL_CONTROL_URL,
+        FakeResponse(
+            json_data={"data": {"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}}
+        ),
+    )
+    session.add(
+        "get",
+        f"{iot}{Endpoint.IOT_AIR_HOME}/S1/home",
+        FakeResponse(json_data={"data": {"IAQ": {"dustpm25": "7"}}}),
+    )
+    session.add("get", POLL_SUPPLIES_URL, FakeResponse(json_data={"data": {"suppliesList": []}}))
+    session.add(
+        "post", POLL_COMMAND_URL, FakeResponse(json_data={"code": "S1000", "message": "OK"})
     )

@@ -46,11 +46,17 @@ class TestResponse:
         with pytest.raises(ServerMaintenance):
             await CowayHttpClient._response(resp)
 
-    async def test_error_key_invalid_refresh(self):
-        resp = _mock_response(json_data={"error": {"message": ErrorMessages.INVALID_REFRESH_TOKEN}})
+    @pytest.mark.parametrize(
+        "message",
+        [ErrorMessages.TOKEN_AUTH_ERROR, ErrorMessages.EXPIRED_TOKEN, ErrorMessages.BAD_TOKEN],
+    )
+    async def test_error_key_token_rejected_with_200(self, message):
+        resp = _mock_response(json_data={"error": {"message": message}})
         # A token problem that recovery can fix; still an AuthError subclass.
-        with pytest.raises(TokenRejected):
+        with pytest.raises(TokenRejected) as info:
             await CowayHttpClient._response(resp)
+        assert isinstance(info.value, AuthError)
+        assert type(info.value) is TokenRejected
 
     async def test_error_key_generic(self):
         resp = _mock_response(json_data={"error": {"message": "some error"}})
@@ -207,26 +213,13 @@ class TestConnectionErrors:
                 pass
 
     async def test_body_read_failure_is_wrapped(self, fake_session):
-        html_url = "https://iocare2.coway.com/en/p1/product/MODEL"
-        fake_session.add(
-            "get",
-            html_url,
-            FakeResponse(content_type="text/html", read_error=ClientPayloadError("truncated")),
-        )
+        fake_session.add("get", self.URL, FakeResponse(read_error=ClientPayloadError("truncated")))
         client = CowayHttpClient(session=fake_session)
 
-        with pytest.raises(CowayConnectionError, match="ClientPayloadError"):
-            await client._get_purifier_html("nick", "serial", "MODEL", "p1")
+        with pytest.raises(CowayConnectionError, match="ClientPayloadError") as info:
+            await client._get_endpoint(self.URL, {}, None)
 
-    async def test_purifier_html_without_nickname_sends_empty_header(self, fake_session):
-        html_url = "https://iocare2.coway.com/en/p1/product/MODEL"
-        fake_session.add("get", html_url, FakeResponse(content_type="text/html", text="<html/>"))
-        client = CowayHttpClient(session=fake_session)
-
-        assert await client._get_purifier_html(None, "serial", "MODEL", "p1") == "<html/>"
-
-        (call,) = fake_session.requests("get", html_url)
-        assert call["headers"]["dvcnick"] == ""
+        assert isinstance(info.value.__cause__, ClientPayloadError)
 
     async def test_api_errors_are_not_reclassified(self, fake_session):
         fake_session.add("get", self.URL, FakeResponse(json_data={"error": {"message": "nope"}}))

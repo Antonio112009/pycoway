@@ -1,7 +1,6 @@
 """Tests for purifier control commands."""
 
 import json
-from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -12,7 +11,7 @@ from pycoway.client import CowayClient
 from pycoway.constants import CommandCode, Endpoint, LightMode
 from pycoway.devices.control import CowayControlClient
 from pycoway.exceptions import CowayConnectionError, CowayError
-from tests.fakes import FakeResponse
+from tests.fakes import FakeResponse, FakeTokenProvider
 
 
 def _mock_control_client(response) -> CowayControlClient:
@@ -79,11 +78,7 @@ class TestControlTransport:
     """Control commands through the real request path with a fake session."""
 
     def _client(self, fake_session) -> CowayClient:
-        client = CowayClient("email@example.com", "password", session=fake_session)
-        client.access_token = "acc"
-        client.refresh_token = "ref"
-        client.token_expiration = datetime.now(UTC) + timedelta(hours=1)
-        return client
+        return CowayClient(FakeTokenProvider("acc"), session=fake_session)
 
     async def test_power_command_posts_expected_body(self, fake_session, sample_device):
         url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-status"

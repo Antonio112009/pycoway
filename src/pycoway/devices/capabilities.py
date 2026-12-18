@@ -14,7 +14,6 @@ class DeviceCapabilities:
     modes: tuple[str, ...] = ("auto", "night")
     light_modes: tuple[str, ...] = ("on", "off")
     fan_speeds: tuple[int, ...] = (1, 2, 3)
-    inverted_lux: bool = False
 
 
 def capabilities_for(device: DeviceAttributes) -> DeviceCapabilities:
@@ -29,7 +28,6 @@ def capabilities_for(device: DeviceAttributes) -> DeviceCapabilities:
             return DeviceCapabilities(
                 modes=("auto", "night", "rapid"),
                 light_modes=("on", "off", "aqi_off"),
-                inverted_lux=True,
             )
         if "icon" in model:
             return DeviceCapabilities(light_modes=("on", "off", "aqi_off", "half_off"))

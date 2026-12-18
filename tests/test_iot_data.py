@@ -11,6 +11,7 @@ from pycoway.devices.data import CowayDataClient
 from pycoway.devices.models import DeviceAttributes
 from pycoway.devices.parser import extract_iot_parsed_info
 from pycoway.exceptions import CowayError
+from tests.fakes import FakeTokenProvider
 
 
 @pytest.fixture
@@ -124,7 +125,6 @@ def _mock_iot_client(response: dict) -> CowayDataClient:
     """Create a CowayDataClient with a mocked _get_iot_endpoint."""
     client = CowayDataClient.__new__(CowayDataClient)
     client._get_iot_endpoint = AsyncMock(return_value=response)
-    client.check_token = True
     client._check_token = AsyncMock()
     return client
 
@@ -244,7 +244,6 @@ class TestExtractIOTParsedInfo:
     def test_empty_responses(self):
         result = extract_iot_parsed_info({}, {}, {})
         assert result["status_info"] == {}
-        assert result["mcu_info"] == {}
         assert result["sensor_info"] == {}
         assert result["device_info"] == {}
         assert result["filter_info"] == {}
@@ -285,7 +284,7 @@ class TestExtractIOTParsedInfo:
 
 class TestIOTDevicesCache:
     def _client(self, devices: list[dict]) -> CowayDataClient:
-        client = CowayDataClient("email@example.com", "password")
+        client = CowayDataClient(FakeTokenProvider())
         client._get_iot_user_devices = AsyncMock(return_value=devices)
         return client
 
@@ -306,7 +305,7 @@ class TestIOTDevicesCache:
 
 class TestCollectionRefresh:
     def _client(self) -> CowayClient:
-        client = CowayClient("email@example.com", "password")
+        client = CowayClient(FakeTokenProvider())
         client._check_token = AsyncMock()
         client.places = [{"placeId": "p1", "deviceCnt": 1}]
         client._get_purifiers = AsyncMock(
@@ -321,7 +320,6 @@ class TestCollectionRefresh:
             return_value={"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}
         )
         client._get_iot_air_home = AsyncMock(return_value={})
-        client._get_purifier_html = AsyncMock(side_effect=CowayError("no html"))
         client._fetch_filter_status = AsyncMock(return_value=[])
         return client
 
@@ -360,8 +358,6 @@ class TestCollectionRefresh:
         assert data.purifiers["SER1"].is_on is True
         assert data.purifiers["SER1"].auto_mode is True
         assert data.purifiers["SER1"].network_status is True
-        # The batch no longer toggles token checking; the lock serialises it.
-        assert client.check_token is True
 
     async def test_failed_device_raises(self):
         client = self._client()
@@ -387,12 +383,6 @@ class TestCollectionRefresh:
         assert "boom-SER2" not in caplog.text
         assert "purifier 1" in caplog.text  # named as the error that was raised
 
-    async def test_html_failure_does_not_fail_device(self):
-        client = self._client()
-        data = await client.devices.refresh()
-        assert data.purifiers["SER1"].mcu_version is None
-        assert data.purifiers["SER1"].lux_sensor is None
-
     async def test_device_without_serial_or_barcode_raises(self):
         client = self._client()
         client._get_purifiers = AsyncMock(return_value=[{"dvcNick": "Ghost"}])
@@ -405,7 +395,6 @@ class TestCollectionRefresh:
         data = await client.devices.refresh()
 
         assert set(data.purifiers) == {"SER1"}
-        client._get_purifier_html.assert_awaited_once_with(None, "SER1", "", "p1")
         client._fetch_filter_status.assert_awaited_once_with("p1", "SER1", "SER1")
 
     async def test_isolate_control_failure(self):

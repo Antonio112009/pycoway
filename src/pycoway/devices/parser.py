@@ -1,7 +1,5 @@
 """Parsing logic for building CowayPurifier objects from raw API data."""
 
-import contextlib
-import json
 import logging
 from typing import Any
 
@@ -9,89 +7,8 @@ from bs4 import BeautifulSoup
 
 from pycoway.constants import IAQ_FIELD_MAP, CommandCode, SensorCode, SensorKey
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, FilterInfo
-from pycoway.exceptions import CowayError
 
 LOGGER = logging.getLogger(__name__)
-
-
-def _decode_embedded_json(raw: str) -> dict[str, Any]:
-    """Decode the JSON blob embedded in the purifier HTML page.
-
-    The page embeds the JSON inside a JS string, so it usually arrives
-    with escaped quotes. Try the least destructive interpretation first:
-    plain JSON, then JS-unescaped, and only as a last resort the legacy
-    strip-all-backslashes fallback (which corrupts ``\\n``/``\\uXXXX``
-    escapes inside string values).
-    """
-    candidates = (
-        raw,
-        raw.replace('\\"', '"').replace("\\\\", "\\"),
-        raw.replace("\\", ""),
-    )
-    decoded: Any = None
-    for candidate in candidates[:-1]:
-        with contextlib.suppress(json.JSONDecodeError):
-            decoded = json.loads(candidate)
-            break
-    else:
-        decoded = json.loads(candidates[-1])
-    # Anything but an object carries no purifier data.
-    return decoded if isinstance(decoded, dict) else {}
-
-
-def parse_purifier_html(html: str, nick_name: str) -> dict[str, Any] | None:
-    """Extract the purifier JSON data embedded in the HTML page.
-
-    Returns the first dict child from the top-level 'children' key,
-    or None if not found.
-    """
-
-    soup = BeautifulSoup(html, "html.parser")
-    try:
-        script_search = soup.select('script:-soup-contains("sensorInfo")')
-        script_text = script_search[0].text
-        start_index = script_text.find("{")
-        end_index = script_text.rfind("}")
-        purifier_json = _decode_embedded_json(script_text[start_index : end_index + 1])
-    except (IndexError, AttributeError, KeyError, json.JSONDecodeError, ValueError) as exc:
-        raise CowayError(f"Failed to parse purifier HTML page for info: {exc}") from exc
-
-    if not isinstance(purifier_json, dict) or not isinstance(purifier_json.get("children"), list):
-        LOGGER.debug(
-            "No children key found for purifier %s. Setting purifier info to None.", nick_name
-        )
-        return None
-
-    for data in purifier_json["children"]:
-        if isinstance(data, dict):
-            return data
-    return None
-
-
-def extract_html_supplements(purifier_info: dict[str, Any]) -> dict[str, Any]:
-    """Extract MCU version and lux sensor from HTML-parsed purifier data.
-
-    These two data points are only available from the legacy HTML page
-    scrape and not from the IoT JSON API.
-    """
-
-    mcu_version: str | None = None
-    lux: int | None = None
-
-    for data in purifier_info.get("coreData") or []:
-        if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
-            continue
-        inner = data["data"]
-        if "currentMcuVer" in inner:
-            mcu_version = inner["currentMcuVer"]
-        if isinstance(inner.get("sensorInfo"), dict):
-            attrs = inner["sensorInfo"].get("attributes") or {}
-            raw_lux = attrs.get(SensorCode.LUX) if isinstance(attrs, dict) else None
-            if raw_lux is not None:
-                with contextlib.suppress(ValueError, TypeError):
-                    lux = int(raw_lux)
-
-    return {"mcu_version": mcu_version, "lux": lux}
 
 
 def build_filter_dict(filter_info: list[dict[str, Any]]) -> dict[str, Any]:
@@ -221,7 +138,6 @@ def build_purifier(
 
     return CowayPurifier(
         device_attr=device_attr,
-        mcu_version=parsed_info["mcu_info"].get("currentMcuVer"),
         network_status=network_status,
         is_on=_online(status.get("0001")),
         auto_mode=mode_value == 1 if mode_value is not None else None,
@@ -247,7 +163,6 @@ def build_purifier(
         carbon_dioxide=sensor.get(SensorKey.CO2),
         volatile_organic_compounds=sensor.get(SensorKey.VOCS),
         air_quality_index=sensor.get(SensorKey.IAQ),
-        lux_sensor=sensor.get(SensorCode.LUX),
         pre_filter_change_frequency=pre_filter_change_frequency,
         smart_mode_sensitivity=status.get("000A"),
         filters=build_filter_info_list(raw_filters) if raw_filters else None,
@@ -333,7 +248,6 @@ def extract_iot_parsed_info(
 
     return {
         "device_info": {},
-        "mcu_info": {},
         "network_info": network_info,
         "sensor_info": sensor_info,
         "status_info": status_attrs,

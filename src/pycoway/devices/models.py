@@ -27,7 +27,6 @@ class DeviceAttributes:
     station_cd: str | None = None
     self_manage_yn: str | None = None
     mqtt_device: bool = field(default=False)
-    html_model_code: str | None = None
 
 
 @dataclass(slots=True)
@@ -60,7 +59,6 @@ class CowayPurifier:
     """Dataclass for Coway IoCare Purifier"""
 
     device_attr: DeviceAttributes
-    mcu_version: str | None
     network_status: bool | None
     is_on: bool | None
     auto_mode: bool | None
@@ -82,7 +80,6 @@ class CowayPurifier:
     carbon_dioxide: int | None
     volatile_organic_compounds: int | None
     air_quality_index: int | None
-    lux_sensor: int | None
     pre_filter_change_frequency: int | None
     smart_mode_sensitivity: int | None
     filters: list[FilterInfo] | None
