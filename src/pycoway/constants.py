@@ -99,6 +99,10 @@ class Header(StrEnum):
 class ErrorMessages(StrEnum):
     BAD_TOKEN = "Unauthenticated (crypto/rsa: verification error)"
     EXPIRED_TOKEN = "Unauthenticated (Token is expired)"
+    # Answer to a token the gateway cannot authenticate ("token authentication
+    # error"). A valid token on a path it may not use gets "not Allowed page"
+    # instead, which is a permission problem and must not trigger a new login.
+    TOKEN_AUTH_ERROR = "Unauthenticated (토큰 인증 오류)"
     INVALID_REFRESH_TOKEN = (
         "통합회원 토큰 갱신 오류 (error: invalid_grant)(error_desc: Invalid refresh token)"
     )

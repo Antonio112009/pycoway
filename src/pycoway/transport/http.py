@@ -29,7 +29,9 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-_TOKEN_REJECTED = frozenset({ErrorMessages.BAD_TOKEN, ErrorMessages.EXPIRED_TOKEN})
+_TOKEN_REJECTED = frozenset(
+    {ErrorMessages.BAD_TOKEN, ErrorMessages.EXPIRED_TOKEN, ErrorMessages.TOKEN_AUTH_ERROR}
+)
 
 
 def response_data(response: dict[str, Any]) -> dict[str, Any]:

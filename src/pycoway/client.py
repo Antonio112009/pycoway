@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
 
     from pycoway.account.auth import TokenProvider, TokenRejectedCallback
+    from pycoway.account.device_flow import DeviceFlowAuth
 
 
 class CowayClient(CowayControlClient):
@@ -39,3 +40,21 @@ class CowayClient(CowayControlClient):
         client._token_provider = provider
         client._on_token_rejected = on_token_rejected
         return client
+
+    @classmethod
+    def from_device_flow(
+        cls,
+        auth: DeviceFlowAuth,
+        *,
+        session: ClientSession | None = None,
+        timezone: str | None = None,
+    ) -> Self:
+        """Use a Coway ID device-flow sign-in.
+
+        ``auth`` supplies the access token and refreshes it. A token that
+        Coway refuses is refreshed once and the request is retried.
+        ``SessionExpired`` means the user has to sign in again.
+        """
+        return cls.from_token_provider(
+            auth, session=session, timezone=timezone, on_token_rejected=auth.token_rejected
+        )

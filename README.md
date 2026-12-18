@@ -17,6 +17,7 @@
 - Filter health monitoring: pre-filter, MAX2, and odor filter with detailed supply info
 - Unified data from three API sources: IoT JSON, legacy REST, and HTML scrape
 - Automatic token and session management
+- Coway ID sign-in with the OAuth 2.0 device flow, without handling the password
 - Automated tests on Python 3.14 and 3.15
 - Automated semantic version bumping, GitHub releases, and PyPI publishing
 
@@ -245,6 +246,10 @@ from pycoway import AuthError, CowayConnectionError, CowayError, PasswordExpired
 | `CowayError` | Base exception for all library errors |
 | `CowayConnectionError` | Network error talking to Coway (connection, timeout, payload); the aiohttp error is `__cause__` |
 | `AuthError` | Authentication failed: the credentials were rejected |
+| `SessionExpired` | Subclass of `AuthError`: the device-flow sign-in is no longer valid and the user has to sign in again |
+| `DeviceFlowError` | The Coway ID device flow failed; `.error` holds the OAuth error code |
+| `AuthorizationDenied` | Subclass of `DeviceFlowError`: the user declined the sign-in |
+| `AuthorizationExpired` | Subclass of `DeviceFlowError`: the code ran out before it was approved |
 | `TokenRejected` | Subclass of `AuthError`: Coway rejected the access token. The client logs in again and retries once on its own, so you normally won't see it; if the new token is rejected too, a plain `CowayError` is raised, since the credentials work |
 | `PasswordExpired` | Coway requires a password change |
 | `ServerMaintenance` | Coway API is under maintenance |
@@ -305,6 +310,7 @@ src/pycoway/
 ├── py.typed               # PEP 561 marker
 ├── account/
 │   ├── auth.py            # Authentication (login, token refresh)
+│   ├── device_flow.py     # Coway ID device flow (sign-in, refresh, revoke)
 │   └── maintenance.py     # Server maintenance checks
 ├── devices/
 │   ├── collection.py      # DeviceCollection and PurifierDevice public API
@@ -316,6 +322,62 @@ src/pycoway/
 └── transport/
     └── http.py            # HTTP base client with session management
 ```
+
+## Signing in with Coway ID (device flow)
+
+Coway ID supports the OAuth 2.0 device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)).
+The user approves the sign-in on their phone or in a browser, so the Coway
+password never reaches your application. You need a `client_id` issued by
+Coway for your application. PyCoway does not ship one.
+
+```python
+from pycoway import CowayClient, CowayDeviceFlow, DeviceFlowAuth, DeviceFlowTokens
+
+flow = CowayDeviceFlow(
+    client_id,
+    session=session,
+    device_id=installation_uuid,  # stable per installation
+    device_name="My application",  # shown on the approval screen
+)
+
+# 1. Show the code and the link (the complete link works as a QR code).
+authorization = await flow.request_authorization()
+print(authorization.user_code, authorization.verification_uri_complete)
+
+# 2. Wait until the user approves. Cancel the task to stop waiting.
+tokens = await flow.wait_for_tokens(authorization)
+save(tokens.as_dict())  # contains secrets
+
+
+# 3. Use the tokens. They are refreshed for you; save every update.
+async def on_tokens_updated(tokens: DeviceFlowTokens) -> None:
+    save(tokens.as_dict())
+
+
+auth = DeviceFlowAuth(flow, tokens, on_tokens_updated=on_tokens_updated)
+client = CowayClient.from_device_flow(auth, session=session, timezone="UTC")
+snapshot = await client.devices.refresh()
+```
+
+After a restart, rebuild the tokens with `DeviceFlowTokens.from_dict(saved)`.
+
+- **Save every update.** Coway rotates the refresh token. `on_tokens_updated`
+  is awaited before the new access token is used, so the newest refresh token
+  is stored first. A stale one ends the session.
+- **Account identifier.** `tokens.subject` is the stable Coway account id
+  (the `sub` claim of the ID token), suitable as a unique id.
+- **Reuse `device_id`.** Sending the same value again updates the existing
+  sign-in. A new value takes another of the account's sign-in slots.
+- **Signing out.** `await auth.revoke()` revokes the refresh token. It is
+  best effort and never raises.
+- **Errors.** `SessionExpired` means the user has to sign in again.
+  `AuthorizationDenied` and `AuthorizationExpired` end a pending sign-in.
+  `DeviceFlowError` covers everything else Coway ID refuses, with the OAuth
+  code in `.error`. Network failures stay `CowayConnectionError` and are safe
+  to retry.
+- **Not available with this sign-in.** The MCU firmware version and the lux
+  sensor come from a page that does not serve them to device-flow tokens, so
+  `mcu_version` and `lux_sensor` are `None`.
 
 ## Partial updates and token providers
 
@@ -332,8 +394,8 @@ that token, the client logs in again once. Pass
 `on_token_rejected=async_callback` to be told which token was refused before
 the provider is asked again, so the host can force a refresh instead of
 returning the same cached value. This adapter does
-not register an application or grant access. Coway device authorization is
-pending provider documentation. Password login remains available.
+not register an application or grant access. For Coway's own device
+authorization see the section above. Password login remains available.
 
 Do not share raw login responses, URLs, account data or device identifiers.
 

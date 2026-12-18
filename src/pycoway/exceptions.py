@@ -32,6 +32,34 @@ class TokenRejected(AuthError):
         self.token: str | None = None
 
 
+class SessionExpired(AuthError):
+    """Coway no longer accepts the stored device-flow sign-in.
+
+    The refresh token has expired, was revoked, or was pushed out by a
+    newer sign-in. Only a new device-flow sign-in by the user fixes it.
+    """
+
+
+class DeviceFlowError(CowayError):
+    """The Coway ID device flow failed.
+
+    ``error`` is the OAuth error code from Coway ID when it sent one, for
+    example ``invalid_client`` for an unknown client id.
+    """
+
+    def __init__(self, message: str, *, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error = error
+
+
+class AuthorizationDenied(DeviceFlowError):
+    """The user declined the sign-in on the approval screen."""
+
+
+class AuthorizationExpired(DeviceFlowError):
+    """The sign-in code ran out before the user approved it."""
+
+
 class PasswordExpired(CowayError):
     """Coway API indicating password has expired."""
 
