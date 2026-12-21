@@ -23,10 +23,14 @@ POLL_DEVICE = {
     "categoryName": CATEGORY_NAME,
     "deviceSerial": "S1",
     "dvcNick": "Bedroom",
+    "modelCode": "02EUZ",
     "placeId": "p1",
-    "prodType": "02EUZ",
+    "productModel": "AP-1234X",
 }
-POLL_CONTROL_URL = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/S1/control"
+POLL_CONNECTION_URL = f"{Endpoint.BASE_URI}{Endpoint.DEVICES}/S1/connection"
+POLL_STATUS_URL = f"{Endpoint.BASE_URI}{Endpoint.DEVICES}/S1/status"
+POLL_IAQ_URL = f"{Endpoint.BASE_URI}{Endpoint.AIR_DEVICES}/S1/iaq-info"
+POLL_TIMER_URL = f"{Endpoint.BASE_URI}{Endpoint.AIR_DEVICES}/S1/timer"
 POLL_SUPPLIES_URL = f"{PLACES_URL}/p1/devices/S1/supplies"
 POLL_COMMAND_URL = f"{PLACES_URL}/p1/devices/S1/control-status"
 
@@ -182,9 +186,62 @@ def add_account_routes(session: FakeSession, places: list[dict[str, Any]] | None
     )
 
 
+def ok(data: Any) -> FakeResponse:
+    """A successful answer of a documented endpoint carrying ``data``."""
+    return FakeResponse(json_data={"code": "S1000", "message": "OK", "data": data})
+
+
+def result_code(code: str) -> FakeResponse:
+    """A 200 answer that Coway marked with a result code other than success."""
+    return FakeResponse(json_data={"code": code, "message": "rejected", "data": None})
+
+
+def status_ok(attributes: dict[str, Any] | None = None) -> FakeResponse:
+    """A status answer; by default the device is on, in auto mode, at speed 2."""
+    attrs = {"0001": 1, "0002": 1, "0003": 2} if attributes is None else attributes
+    return ok({"statusInfo": {"requestId": "000000000004E-01", "attributes": attrs}})
+
+
+def device_urls(serial: str, place_id: str = "p1") -> dict[str, str]:
+    """The URL of every read one device's poll can send, by short name."""
+    base = Endpoint.BASE_URI
+    return {
+        "connection": f"{base}{Endpoint.DEVICES}/{serial}/connection",
+        "status": f"{base}{Endpoint.DEVICES}/{serial}/status",
+        "iaq": f"{base}{Endpoint.AIR_DEVICES}/{serial}/iaq-info",
+        "timer": f"{base}{Endpoint.AIR_DEVICES}/{serial}/timer",
+        "supplies": f"{PLACES_URL}/{place_id}/devices/{serial}/supplies",
+    }
+
+
+def add_device_routes(
+    session: FakeSession, serial: str = "S1", place_id: str = "p1", **overrides: Any
+) -> dict[str, str]:
+    """Register one healthy device's reads; ``overrides`` replace single ones.
+
+    An override is one outcome or a tuple of outcomes queued in order.
+    Returns the URLs by short name (see :func:`device_urls`).
+    """
+    urls = device_urls(serial, place_id)
+    outcomes: dict[str, Any] = {
+        "connection": ok({"isConnection": True}),
+        "status": status_ok(),
+        "iaq": ok({"pmType": "pm25", "iaqValue": 7, "iaqGrade": 1, "iaqList": []}),
+        "timer": ok({"offTimer": "0"}),
+        "supplies": ok({"suppliesList": []}),
+    }
+    unknown = set(overrides) - set(outcomes)
+    if unknown:
+        raise AssertionError(f"unknown device route(s): {sorted(unknown)}")
+    outcomes.update(overrides)
+    for name, outcome in outcomes.items():
+        queue = outcome if isinstance(outcome, tuple) else (outcome,)
+        session.add("get", urls[name], *queue)
+    return urls
+
+
 def add_poll_routes(session: FakeSession) -> None:
     """Register everything one poll of ``POLL_DEVICE`` and a power command request."""
-    iot = Endpoint.IOT_BASE_URI
     session.add(
         "get",
         f"{PLACES_URL}/p1/devices",
@@ -192,27 +249,10 @@ def add_poll_routes(session: FakeSession) -> None:
     )
     session.add(
         "get",
-        f"{iot}{Endpoint.IOT_USER_DEVICES}",
-        FakeResponse(json_data={"data": {"deviceInfos": [{"barcode": "S1", "comType": "WIFI"}]}}),
-    )
-    session.add(
-        "get",
         f"{Endpoint.BASE_URI}{Endpoint.NOTICES}",
         FakeResponse(json_data={"data": {"content": []}}),
     )
-    session.add(
-        "get",
-        POLL_CONTROL_URL,
-        FakeResponse(
-            json_data={"data": {"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}}
-        ),
-    )
-    session.add(
-        "get",
-        f"{iot}{Endpoint.IOT_AIR_HOME}/S1/home",
-        FakeResponse(json_data={"data": {"IAQ": {"dustpm25": "7"}}}),
-    )
-    session.add("get", POLL_SUPPLIES_URL, FakeResponse(json_data={"data": {"suppliesList": []}}))
+    add_device_routes(session)
     session.add(
         "post", POLL_COMMAND_URL, FakeResponse(json_data={"code": "S1000", "message": "OK"})
     )

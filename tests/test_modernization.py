@@ -7,14 +7,13 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from pycoway import AuthError, CowayClient, RateLimited, capabilities_for
-from pycoway.devices.parser import build_purifier, extract_iot_parsed_info
+from pycoway.devices.parser import _online, build_purifier, extract_parsed_info
 from tests.fakes import USER_INFO_URL, FakeResponse, FakeTokenProvider, add_account_routes
 
 
 @pytest.mark.parametrize("flag", [0, False, "0", "false", "offline", {"isOnline": "N"}])
 def test_offline_flags(flag):
-    info = extract_iot_parsed_info({"netStatus": flag}, {}, {})
-    assert info["network_info"]["wifiConnected"] is False
+    assert _online(flag) is False
 
 
 @given(
@@ -26,14 +25,16 @@ def test_offline_flags(flag):
     )
 )
 def test_unknown_flags_remain_unknown(value):
-    assert extract_iot_parsed_info({"netStatus": value}, {}, {})["network_info"] == {}
+    assert _online(value) is None
 
 
 def test_missing_status_and_model_capabilities(sample_device):
-    purifier = build_purifier(sample_device, extract_iot_parsed_info({}, {}, {}))
+    purifier = build_purifier(sample_device, extract_parsed_info({}, {}, None))
     assert purifier.is_on is None
     assert purifier.auto_mode is None
     assert purifier.light_on is None
+    assert purifier.network_status is None
+    assert purifier.aq_grade is None
     sample_device.model_code = "Airmega 250S (BT Available)"
     assert "rapid" in capabilities_for(sample_device).modes
 
@@ -74,7 +75,6 @@ async def test_device_interface_discovers_once_and_refreshes_only_one():
             {"deviceSerial": "b", "placeId": "p"},
         ]
     )
-    client._get_iot_user_devices = AsyncMock(return_value=[])
     client._send_control = AsyncMock()
     client._build_purifier_from_device = AsyncMock()
     first, other = await client.devices.list()

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, ContentTypeError
 
 from pycoway.constants import (
+    DEFAULT_REGION,
     TIMEOUT,
     ErrorMessages,
     Header,
@@ -29,6 +30,14 @@ LOGGER = logging.getLogger(__name__)
 _TOKEN_REJECTED = frozenset(
     {ErrorMessages.BAD_TOKEN, ErrorMessages.EXPIRED_TOKEN, ErrorMessages.TOKEN_AUTH_ERROR}
 )
+
+
+class ResultCodeError(CowayError):
+    """A 200 answer whose ``code`` is not the success code."""
+
+    def __init__(self, code: object) -> None:
+        super().__init__(f"Coway rejected the request (code {code})")
+        self.code = code
 
 
 def response_data(response: dict[str, Any]) -> dict[str, Any]:
@@ -174,26 +183,7 @@ class CowayHttpClient:
 
     def _construct_control_header(self) -> dict[str, str]:
         """Build header for purifier control commands."""
-        return self._build_auth_header(region="NUS")
-
-    def _construct_iot_header(self, trcode: str = "") -> dict[str, str]:
-        """Build header for the IoT JSON API calls."""
-        headers = self._build_auth_header(profile="prod")
-        if trcode:
-            headers["trcode"] = trcode
-        return headers
-
-    async def _get_iot_endpoint(
-        self,
-        endpoint: str,
-        params: dict[str, Any] | None = None,
-        trcode: str = "",
-    ) -> dict[str, Any]:
-        """GET an IoT JSON API endpoint."""
-
-        headers = self._construct_iot_header(trcode)
-        async with self._request("get", endpoint, headers=headers, params=params) as resp:
-            return await self._response(resp)
+        return self._build_auth_header(region=DEFAULT_REGION)
 
     @staticmethod
     async def _response(resp: ClientResponse) -> dict[str, Any]:
@@ -234,7 +224,7 @@ class CowayHttpClient:
         if code == "M1000":
             raise ServerMaintenance("Coway servers are undergoing maintenance")
         if code is not None and code != "S1000":
-            raise CowayError(f"Coway rejected the request (code {code})")
+            raise ResultCodeError(code)
         return response
 
     @staticmethod

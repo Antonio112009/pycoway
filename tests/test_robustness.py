@@ -17,7 +17,6 @@ ATTR = DeviceAttributes(
     model_code=None,
     code=None,
     name="Bedroom",
-    product_name=None,
     place_id="p1",
 )
 
@@ -57,16 +56,19 @@ class TestNullData:
         rows = await client._fetch_place_devices({"placeId": "p1"}, {}, {})
         assert [row["deviceSerial"] for row in rows] == ["S1"]
 
-    async def test_iot_control_and_air(self):
+    async def test_device_reads(self):
         client = _client()
-        client._get_iot_endpoint = AsyncMock(return_value={"data": None})
-        assert await client._get_iot_device_control(ATTR) == {}
-        assert await client._get_iot_air_home(ATTR) == {}
+        client._get_endpoint = AsyncMock(return_value={"data": None})
+        assert await client._get_status(ATTR) == {}
+        assert await client._get_air_quality(ATTR) == {}
+        assert await client._get_timer(ATTR) == {}
+        assert await client._get_connection(ATTR) is None
 
-    async def test_iot_user_devices(self):
+    @pytest.mark.parametrize("flag", ["true", 1, 0, None, {}])
+    async def test_connection_flag_that_is_not_a_boolean_is_unknown(self, flag):
         client = _client()
-        client._get_iot_endpoint = AsyncMock(return_value={"data": {"deviceInfos": None}})
-        assert await client._get_iot_user_devices() == []
+        client._get_endpoint = AsyncMock(return_value={"data": {"isConnection": flag}})
+        assert await client._get_connection(ATTR) is None
 
     @pytest.mark.parametrize("payload", [{"data": None}, {"data": {"memberInfo": None}}])
     async def test_country_code(self, payload):
@@ -91,13 +93,13 @@ class TestNullData:
 class TestTokenBookkeeping:
     async def test_rejection_records_the_sent_token(self):
         session = FakeSession()
-        url = f"{Endpoint.IOT_BASE_URI}/x"
+        url = f"{Endpoint.BASE_URI}/x"
         expired = FakeResponse(status=401, json_data={"message": ErrorMessages.EXPIRED_TOKEN})
         session.add("get", url, expired)
         client = _client(session)
 
         with pytest.raises(TokenRejected) as info:
-            await client._get_iot_endpoint(url)
+            await client._get_endpoint(url, client._build_auth_header(), None)
         assert info.value.token == "acc-old"
 
     async def test_token_refreshed_inside_operation_is_still_renewed(self):

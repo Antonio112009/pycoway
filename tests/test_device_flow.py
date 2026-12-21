@@ -28,11 +28,13 @@ from pycoway.account import device_flow
 from pycoway.constants import Endpoint, ErrorMessages
 from tests.fakes import (
     DEFAULT_PLACE,
+    POLL_STATUS_URL,
     USER_INFO_URL,
     FakeResponse,
     FakeSession,
     add_account_routes,
     add_poll_routes,
+    status_ok,
 )
 
 CLIENT_ID = "test-client-id"
@@ -558,24 +560,24 @@ class TestClient:
     ):
         add_account_routes(fake_session)
         fake_session.add("post", TOKEN_URL, FakeResponse(json_data=_token_body("acc-2", "ref-2")))
-        url = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_USER_DEVICES}"
+        url = f"{Endpoint.BASE_URI}{Endpoint.DEVICES}/S1/status"
         fake_session.add(
             "get",
             url,
             FakeResponse(status=401, json_data={"code": "F1016", "message": message}),
-            FakeResponse(json_data={"code": "S1000", "data": {"deviceInfos": []}}),
+            FakeResponse(json_data={"code": "S1000", "data": {"statusInfo": {}}}),
         )
         auth = DeviceFlowAuth(_flow(fake_session), _tokens())
         client = CowayClient.from_device_flow(auth, session=fake_session, timezone="UTC")
 
         async def call():
             await client._check_token()
-            return await client._get_iot_endpoint(url)
+            return await client._get_endpoint(url, client._build_auth_header(), None)
 
         with caplog.at_level(logging.WARNING):
             response = await client._with_token_recovery(call)
 
-        assert response["data"] == {"deviceInfos": []}
+        assert response["data"] == {"statusInfo": {}}
         sent = [r["headers"]["authorization"] for r in fake_session.requests("get", url)]
         assert sent == ["Bearer acc-old", "Bearer acc-2"]
         assert auth.tokens.refresh_token == "ref-2"
@@ -610,7 +612,7 @@ class TestClient:
 class TestPollThroughDevices:
     """The call Home Assistant makes on every update: ``client.devices.refresh()``."""
 
-    CONTROL_URL = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/S1/control"
+    STATUS_URL = POLL_STATUS_URL
 
     def _client(self, session: FakeSession, tokens: DeviceFlowTokens) -> tuple:
         add_poll_routes(session)
@@ -623,14 +625,12 @@ class TestPollThroughDevices:
         fake_session.add("post", TOKEN_URL, FakeResponse(json_data=_token_body("acc-2", "ref-2")))
         fake_session.add(
             "get",
-            self.CONTROL_URL,
+            self.STATUS_URL,
             FakeResponse(
                 status=401,
                 json_data={"code": "F1016", "message": ErrorMessages.TOKEN_AUTH_ERROR},
             ),
-            FakeResponse(
-                json_data={"data": {"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}}
-            ),
+            status_ok(),
         )
 
         snapshot = await client.devices.refresh()
@@ -640,7 +640,7 @@ class TestPollThroughDevices:
         assert len(fake_session.requests("post", TOKEN_URL)) == 1
         assert auth.tokens.refresh_token == "ref-2"
         sent = [
-            r["headers"]["authorization"] for r in fake_session.requests("get", self.CONTROL_URL)
+            r["headers"]["authorization"] for r in fake_session.requests("get", self.STATUS_URL)
         ]
         assert sent == ["Bearer acc-old", "Bearer acc-2"]
         # The page with firmware and lux is never requested with this sign-in.
@@ -658,7 +658,7 @@ class TestPollThroughDevices:
         fake_session.add("post", TOKEN_URL, _oauth_error("invalid_grant"))
         fake_session.add(
             "get",
-            self.CONTROL_URL,
+            self.STATUS_URL,
             FakeResponse(
                 status=401,
                 json_data={"code": "F1016", "message": ErrorMessages.TOKEN_AUTH_ERROR},

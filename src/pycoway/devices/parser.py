@@ -5,7 +5,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from pycoway.constants import IAQ_FIELD_MAP, CommandCode, SensorCode, SensorKey
+from pycoway.constants import CommandCode, StatusCode
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, FilterInfo
 
 LOGGER = logging.getLogger(__name__)
@@ -61,16 +61,6 @@ def build_filter_info_list(filter_info: list[dict[str, Any]]) -> list[FilterInfo
     return result
 
 
-def _sensor_filter_pct(sensor_info: dict[str, Any], key: str) -> int | None:
-    """Compute filter % remaining from sensor data, or None if unavailable."""
-
-    if key in sensor_info:
-        used = _safe_int(sensor_info[key])
-        if used is not None and 0 <= used <= 100:
-            return 100 - used
-    return None
-
-
 def _online(value: object) -> bool | None:
     """Coway uses flags, numbers and nested status records across its APIs."""
     if isinstance(value, dict):
@@ -84,6 +74,74 @@ def _online(value: object) -> bool | None:
     return None
 
 
+# Coway's guide lists power, mode, fan speed and the two grades as the
+# supported status keys and calls every other key internal. Light, button
+# lock, smart-mode sensitivity and the remaining timer have no other source,
+# so they are read from those keys while this is on.
+READ_UNLISTED_STATUS_KEYS = True
+
+_CONCENTRATIONS = {"pm25": "pm_2_5", "pm10": "pm_10", "co2": "co2"}
+
+
+def _grade(value: object) -> int | None:
+    """Return a 1-4 grade. Zero and a missing key mean no grade."""
+    grade = _safe_int(value)
+    return grade if grade else None
+
+
+def extract_parsed_info(
+    status_data: dict[str, Any],
+    iaq_data: dict[str, Any],
+    connected: bool | None,
+    timer_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the parsed-info dict from the documented device endpoints.
+
+    ``status_data`` is the ``data`` of the status endpoint, ``iaq_data``
+    the ``data`` of the air quality endpoint (empty on models that only
+    report a grade) and ``timer_data`` the ``data`` of the timer endpoint.
+    The returned dict has the shape :func:`build_purifier` expects.
+    """
+
+    status_info = status_data.get("statusInfo")
+    raw_status = status_info.get("attributes") if isinstance(status_info, dict) else None
+    status_attrs: dict[str, Any] = {}
+    for key, value in (raw_status if isinstance(raw_status, dict) else {}).items():
+        converted = _safe_int(value)
+        status_attrs[key] = converted if converted is not None else value
+
+    # The overall reading and the per-sensor list share one shape.
+    sensor_info: dict[str, int] = {}
+    others = iaq_data.get("iaqList")
+    readings = [iaq_data, *(others if isinstance(others, list) else [])]
+    for reading in readings:
+        if not isinstance(reading, dict):
+            continue
+        field = _CONCENTRATIONS.get(str(reading.get("pmType") or "").casefold())
+        value = _safe_int(reading.get("iaqValue"))
+        if field and value is not None:
+            sensor_info.setdefault(field, value)
+
+    # The purifier's own grade drives its indicator light. PM10 wins when
+    # both are present; the air quality endpoint is the fallback.
+    aq_grade = (
+        _grade(status_attrs.get(StatusCode.PM10_GRADE))
+        or _grade(status_attrs.get(StatusCode.PM25_GRADE))
+        or _grade(iaq_data.get("iaqGrade"))
+    )
+
+    timer = _safe_int((timer_data or {}).get("offTimer"))
+
+    return {
+        "connected": connected,
+        "sensor_info": sensor_info,
+        "status_info": status_attrs,
+        "aq_grade": aq_grade,
+        "filter_info": {},
+        "timer_info": timer,
+    }
+
+
 def build_purifier(
     device_attr: DeviceAttributes,
     parsed_info: dict[str, Any],
@@ -91,80 +149,47 @@ def build_purifier(
 ) -> CowayPurifier:
     """Construct a CowayPurifier dataclass from parsed API data."""
 
-    device_info = parsed_info["device_info"]
     status = parsed_info["status_info"]
     sensor = parsed_info["sensor_info"]
     filters = parsed_info["filter_info"]
+    unlisted = status if READ_UNLISTED_STATUS_KEYS else {}
 
-    # Enrich DeviceAttributes with fields from device_info if available.
-    if device_info:
-        device_attr.model = device_info.get("productName") or device_attr.model
-        device_attr.code = device_info.get("modelCode") or device_attr.code
-        device_attr.product_name = device_info.get("prodName") or device_attr.product_name
+    def remaining(key: str) -> int | None:
+        value: int | None = filters[key].get("filterRemain") if key in filters else None
+        return value
 
-    network_status = parsed_info["network_info"].get("wifiConnected")
-    if not network_status and network_status is not None:
-        LOGGER.debug("%s Purifier is not connected to WiFi.", device_attr.name)
-
-    # Filter percentages
-    if filters:
-        if "pre-filter" in filters:
-            pre_filter_pct = filters["pre-filter"].get("filterRemain")
-            pre_filter_change_frequency = filters["pre-filter"].get("replaceCycle")
-        else:
-            pre_filter_pct = _sensor_filter_pct(sensor, SensorCode.PRE_FILTER_USAGE)
-            pre_filter_change_frequency = None
-        max2_pct = (
-            filters["max2"].get("filterRemain")
-            if "max2" in filters
-            else _sensor_filter_pct(sensor, SensorCode.MAX2_FILTER_USAGE)
-        )
-    else:
-        pre_filter_pct = _sensor_filter_pct(sensor, SensorCode.PRE_FILTER_USAGE)
-        max2_pct = _sensor_filter_pct(sensor, SensorCode.MAX2_FILTER_USAGE)
-        pre_filter_change_frequency = None
-
-    odor_filter = (
-        filters["odor-filter"].get("filterRemain")
-        if "odor-filter" in filters
-        else _sensor_filter_pct(sensor, SensorCode.ODOR_FILTER_USAGE)
-    )
-
-    # Air quality readings
-    pm_2_5 = sensor.get(SensorCode.PM25, sensor.get(SensorKey.PM25))
-    pm_10 = sensor.get(SensorCode.PM10, sensor.get(SensorKey.PM10))
-
-    mode_value = status.get("0002")
+    mode_value = status.get(CommandCode.MODE)
+    light = unlisted.get(CommandCode.LIGHT)
 
     return CowayPurifier(
         device_attr=device_attr,
-        network_status=network_status,
-        is_on=_online(status.get("0001")),
+        network_status=parsed_info["connected"],
+        is_on=_online(status.get(CommandCode.POWER)),
         auto_mode=mode_value == 1 if mode_value is not None else None,
         eco_mode=mode_value == 6 if mode_value is not None else None,
         night_mode=mode_value == 2 if mode_value is not None else None,
         rapid_mode=mode_value == 5 if mode_value is not None else None,
-        fan_speed=status.get("0003"),
+        fan_speed=status.get(CommandCode.FAN_SPEED),
         # "0007" semantics are model-dependent: basic models report 2 for
         # on; multi-mode models (250S/IconS) invert this — consumers with
         # those models should compare light_mode against LightMode instead
         # (LightMode is an IntEnum, so it compares equal to this int).
-        light_on=status["0007"] == 2 if status.get("0007") is not None else None,
-        light_mode=status.get("0007"),
-        button_lock=status.get("0024"),
+        light_on=light == 2 if light is not None else None,
+        light_mode=light,
+        button_lock=unlisted.get(CommandCode.BUTTON_LOCK),
         timer=parsed_info["timer_info"],
-        timer_remaining=status.get("0008"),
-        pre_filter_pct=pre_filter_pct,
-        max2_pct=max2_pct,
-        odor_filter_pct=odor_filter,
-        aq_grade=parsed_info["aq_grade"].get("iaqGrade") if parsed_info["aq_grade"] else None,
-        particulate_matter_2_5=pm_2_5,
-        particulate_matter_10=pm_10,
-        carbon_dioxide=sensor.get(SensorKey.CO2),
-        volatile_organic_compounds=sensor.get(SensorKey.VOCS),
-        air_quality_index=sensor.get(SensorKey.IAQ),
-        pre_filter_change_frequency=pre_filter_change_frequency,
-        smart_mode_sensitivity=status.get("000A"),
+        timer_remaining=unlisted.get(CommandCode.TIMER),
+        pre_filter_pct=remaining("pre-filter"),
+        max2_pct=remaining("max2"),
+        odor_filter_pct=remaining("odor-filter"),
+        aq_grade=parsed_info["aq_grade"],
+        particulate_matter_2_5=sensor.get("pm_2_5"),
+        particulate_matter_10=sensor.get("pm_10"),
+        carbon_dioxide=sensor.get("co2"),
+        pre_filter_change_frequency=(
+            filters["pre-filter"].get("replaceCycle") if "pre-filter" in filters else None
+        ),
+        smart_mode_sensitivity=unlisted.get(CommandCode.SMART_SENSITIVITY),
         filters=build_filter_info_list(raw_filters) if raw_filters else None,
     )
 
@@ -177,81 +202,3 @@ def _safe_int(value: Any) -> int | None:
         return int(value)
     except ValueError, TypeError:
         return None
-
-
-def extract_iot_parsed_info(
-    control_data: dict[str, Any],
-    air_data: dict[str, Any],
-    conn_data: dict[str, Any],
-) -> dict[str, Any]:
-    """Build the same parsed-info dict from IoT JSON API responses.
-
-    ``control_data`` comes from the control-status endpoint (``data``
-    contains ``controlStatus``, ``netStatus``, etc.),
-    ``air_data`` from the air/home endpoint (``data`` contains ``IAQ``,
-    ``prodStatus``, ``filterList``, etc.), and ``conn_data`` from the
-    devices-conn endpoint.  The returned dict has the shape
-    :func:`build_purifier` expects.
-    """
-
-    # --- Control status (hex-coded keys, string values → int) ----------
-    raw_status = control_data.get("controlStatus") or {}
-    status_attrs: dict[str, Any] = {}
-    for k, v in raw_status.items():
-        converted = _safe_int(v)
-        status_attrs[k] = converted if converted is not None else v
-
-    # --- IAQ sensor readings → internal sensor keys --------------------
-    iaq = air_data.get("IAQ") or {}
-    sensor_info: dict[str, Any] = {}
-    for iaq_field, sensor_key in IAQ_FIELD_MAP.items():
-        value = iaq.get(iaq_field)
-        converted = _safe_int(value)
-        if converted is not None:
-            sensor_info[sensor_key] = converted
-
-    # --- AQ grade from prodStatus.dustPollution -----------------------
-    prod_status = air_data.get("prodStatus") or {}
-    dust_pollution = _safe_int(prod_status.get("dustPollution"))
-    aq_grade: dict[str, Any] | None = (
-        {"iaqGrade": dust_pollution} if dust_pollution is not None else {}
-    )
-
-    # --- Network status (available in control, air, and conn) ---------
-    network_info: dict[str, Any] = {}
-    for source in (control_data, air_data, conn_data):
-        connected = _online(source.get("netStatus"))
-        if connected is not None:
-            network_info["wifiConnected"] = connected
-            break
-
-    # --- Filters from air/home filterList -----------------------------
-    filter_info: dict[str, Any] = {}
-    for f in air_data.get("filterList") or []:
-        if not isinstance(f, dict):
-            continue
-        name = str(f.get("filterName") or "").casefold()
-        pct = _safe_int(f.get("filterPer"))
-        cycle = _safe_int(f.get("changeCycle"))
-        if "프리필터" in name or "pre" in name:
-            entry: dict[str, Any] = {"filterRemain": pct}
-            if cycle is not None:
-                entry["replaceCycle"] = cycle
-            filter_info["pre-filter"] = entry
-        elif "max2" in name:
-            filter_info["max2"] = {"filterRemain": pct}
-        elif any(kw in name for kw in ("탈취", "odor", "deodor")):
-            filter_info["odor-filter"] = {"filterRemain": pct}
-
-    # --- Timer --------------------------------------------------------
-    timer_value = _safe_int(raw_status.get("offTimer", raw_status.get(CommandCode.TIMER)))
-
-    return {
-        "device_info": {},
-        "network_info": network_info,
-        "sensor_info": sensor_info,
-        "status_info": status_attrs,
-        "aq_grade": aq_grade,
-        "filter_info": filter_info,
-        "timer_info": timer_value,
-    }

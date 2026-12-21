@@ -15,7 +15,7 @@
 - Device control: power, fan speed, light, timers, modes, button lock, and more
 - Air-quality readings: PM2.5, PM10, CO2, VOC, AQI
 - Filter health monitoring: pre-filter, MAX2, and odor filter with detailed supply info
-- Unified data from two API sources: the IoT JSON API and the IoCare REST API
+- Reads only the IoCare+ endpoints Coway documents for third-party integrations
 - Automatic token and session management
 - Coway ID sign-in with the OAuth 2.0 device flow. The library never handles a password
 - Automated tests on Python 3.14 and 3.15
@@ -63,7 +63,7 @@ async def main() -> None:
             print(f"  Power: {'On' if purifier.is_on else 'Off'}")
             print(f"  Fan Speed: {purifier.fan_speed}")
             print(f"  PM10: {purifier.particulate_matter_10}")
-            print(f"  AQI: {purifier.air_quality_index}")
+            print(f"  Air quality grade: {purifier.aq_grade}")
     await flow.close()
 
 
@@ -117,7 +117,8 @@ back the state after the change has reached the purifier.
 
 ## Migrating from 4.x to 5.0
 
-Version 5 removes the password login. Coway moved third-party integrations to
+Version 5 removes the password login and reads device state only from the
+endpoints Coway documents for third-party integrations. Coway moved third-party integrations to
 the Coway ID device flow, so the client now only works with a token provider.
 Use `pycoway<5` for as long as you depend on the password login.
 
@@ -130,6 +131,11 @@ Use `pycoway<5` for as long as you depend on the password login.
 | `client.refresh_token`, `client.token_expiration`, `client.check_token` | Removed. `DeviceFlowAuth.tokens` holds the tokens |
 | `purifier.mcu_version`, `purifier.lux_sensor` | Removed. Coway does not serve them to device-flow tokens |
 | `DeviceAttributes.html_model_code`, `DeviceCapabilities.inverted_lux` | Removed |
+| `purifier.volatile_organic_compounds`, `purifier.air_quality_index` | Removed. No documented endpoint returns them |
+| PM2.5 and PM10 on the 400S, 300S, Mighty S and C-Mighty | `None`. Use `aq_grade` |
+| `DeviceAttributes.product_name`, `prod_name_full` and the IoT discovery fields | Removed. `model_code` holds the product model, for example `AP-2015E`, and `code` the model code |
+| `SensorCode`, `SensorKey` | Removed |
+| `device.control_status()` | Returns the data of the status endpoint |
 
 `CowayClient.from_token_provider(...)` and `on_token_rejected` work as before.
 `client.login()` still exists: it loads the token, the country code and the
@@ -195,12 +201,10 @@ Each `CowayPurifier` includes:
 
 | Field | Type | Description |
 |---|---|---|
-| `particulate_matter_2_5` | `int \| None` | PM2.5 (μg/m³) |
-| `particulate_matter_10` | `int \| None` | PM10 (μg/m³) |
+| `particulate_matter_2_5` | `int \| None` | PM2.5 (μg/m³). `None` on grade-only models |
+| `particulate_matter_10` | `int \| None` | PM10 (μg/m³). `None` on grade-only models |
 | `carbon_dioxide` | `int \| None` | CO₂ (ppm) |
-| `volatile_organic_compounds` | `int \| None` | VOC level |
-| `air_quality_index` | `int \| None` | AQI value |
-| `aq_grade` | `int \| None` | Air quality grade |
+| `aq_grade` | `int \| None` | Air quality grade, 1 (best) to 4 (worst), as the purifier calculates it |
 
 ### Filter Health
 
@@ -234,12 +238,37 @@ For the complete schema, see [`src/pycoway/devices/models.py`](src/pycoway/devic
 
 ## Data Sources
 
-`await client.devices.refresh()` combines two API sources automatically:
+`await client.devices.refresh()` reads these endpoints on
+`https://iocare.iotsvc.coway.com/api/v1`, the only host Coway supports for
+third-party integrations:
 
-| Source | Base URL | Provides |
-|---|---|---|
-| IoT JSON API | `iocareapi.iot.coway.com` | Device status, sensors, timer, air quality |
-| IoCare REST API | `iocare.iotsvc.coway.com` | Places, device list, rich filter data (descriptions, pollutants, dates), notices |
+| Endpoint | Provides |
+|---|---|
+| `/com/places`, `/com/places/{placeId}/devices` | Places, their region and the purifiers in them |
+| `/com/devices/{serial}/connection` | Whether the purifier is online |
+| `/com/devices/{serial}/status` | Power, mode, fan speed and the air quality grade |
+| `/air/devices/{serial}/iaq-info` | Sensor concentrations, on models that report them |
+| `/air/devices/{serial}/timer` | The off timer |
+| `/com/places/{placeId}/devices/{serial}/supplies` | Filter life, replacement dates and cycles |
+
+The connection is read first. While a purifier is offline nothing else is
+requested for it: `network_status` is `False`, the state fields are `None`
+and the last known filters are kept.
+
+**Grade-only models.** On the Airmega 400S (AP-2015E), 300S (AP-1515G),
+Mighty S (AP-1512HHS, AP-1519P) and C-Mighty the particle sensor reports
+relative values, not µg/m³. Coway asks integrations not to show them, so
+`particulate_matter_2_5` and `particulate_matter_10` are `None` there and
+`aq_grade` carries the grade that drives the indicator light.
+`purifier.capabilities.particle_grade_only` tells the two groups apart.
+
+**Polling.** Coway asks for at most one poll per purifier per minute.
+
+**Unlisted status keys.** Coway's guide names power, mode, fan speed and the
+grades as the supported status keys. Light, button lock, smart-mode
+sensitivity and the remaining timer come from other keys of the same
+response. Set `pycoway.devices.parser.READ_UNLISTED_STATUS_KEYS = False` to
+leave them out.
 
 ## Exceptions
 
@@ -325,7 +354,7 @@ src/pycoway/
 │   ├── collection.py      # DeviceCollection and PurifierDevice public API
 │   ├── capabilities.py    # Supported modes and controls by model
 │   ├── control.py         # Internal command transport
-│   ├── data.py            # Data fetching (IoT JSON API + IoCare REST API)
+│   ├── data.py            # Data fetching from the IoCare+ device API
 │   ├── models.py          # Dataclasses (CowayPurifier, FilterInfo, PurifierData)
 │   └── parser.py          # Response parsing and normalisation
 └── transport/

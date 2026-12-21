@@ -186,7 +186,6 @@ class TestPollRacingControlCommand:
         model_code=None,
         code=None,
         name="Bedroom",
-        product_name=None,
         place_id="p1",
     )
 

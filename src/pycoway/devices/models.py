@@ -1,6 +1,6 @@
 """Data classes for Coway IoCare Purifiers."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from .capabilities import DeviceCapabilities, capabilities_for
 
@@ -14,19 +14,9 @@ class DeviceAttributes:
     model_code: str | None
     code: str | None
     name: str | None
-    product_name: str | None
     place_id: str | None
-
-    # Extended fields from the IoT API discovery response.
-    dvc_brand_cd: str | None = None
-    dvc_type_cd: str | None = None
-    prod_name_full: str | None = None
-    order_no: str | None = None
-    sell_type_cd: str | None = None
-    admdong_cd: str | None = None
-    station_cd: str | None = None
-    self_manage_yn: str | None = None
-    mqtt_device: bool = field(default=False)
+    # Region of the place the device is registered at (NUS, EUR or GBR).
+    region: str | None = None
 
 
 @dataclass(slots=True)
@@ -78,8 +68,6 @@ class CowayPurifier:
     particulate_matter_2_5: int | None
     particulate_matter_10: int | None
     carbon_dioxide: int | None
-    volatile_organic_compounds: int | None
-    air_quality_index: int | None
     pre_filter_change_frequency: int | None
     smart_mode_sensitivity: int | None
     filters: list[FilterInfo] | None

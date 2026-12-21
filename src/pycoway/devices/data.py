@@ -3,23 +3,24 @@
 import asyncio
 import logging
 from dataclasses import replace
-from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from pycoway.account.maintenance import CowayMaintenanceClient
 from pycoway.constants import (
     CATEGORY_NAME,
+    DEFAULT_REGION,
+    DEVICE_OFFLINE,
     TIMEOUT,
     Endpoint,
     Header,
-    TrCode,
 )
+from pycoway.devices.capabilities import capabilities_for
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, PurifierData
 from pycoway.devices.parser import (
     build_filter_dict,
     build_purifier,
-    extract_iot_parsed_info,
+    extract_parsed_info,
 )
 from pycoway.exceptions import (
     AuthError,
@@ -28,7 +29,7 @@ from pycoway.exceptions import (
     RateLimited,
     ServerMaintenance,
 )
-from pycoway.transport.http import dict_rows, response_data
+from pycoway.transport.http import ResultCodeError, dict_rows, response_data
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Sequence
@@ -41,7 +42,6 @@ LOGGER = logging.getLogger(__name__)
 
 ACCOUNT_ERRORS = (AuthError, RateLimited, ServerMaintenance)
 FILTER_CACHE_SECONDS = 600
-IOT_DEVICES_CACHE_INTERVAL = 3600  # seconds — discovery fields rarely change
 
 
 def _unwrap_results[T](results: Sequence[T | BaseException], labels: Sequence[str]) -> list[T]:
@@ -93,8 +93,6 @@ class CowayDataClient(CowayMaintenanceClient):
             on_token_rejected=on_token_rejected,
         )
         self._filters: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
-        self._iot_devices_by_barcode: dict[str, dict[str, Any]] | None = None
-        self._iot_devices_cached_at: datetime | None = None
 
     async def _fetch_place_devices(
         self, place: dict[str, Any], headers: dict[str, str], params: dict[str, str]
@@ -111,7 +109,12 @@ class CowayDataClient(CowayMaintenanceClient):
             )
 
         devices = dict_rows(response_data(response).get("content"))
-        return [d for d in devices if d.get("categoryName") == CATEGORY_NAME]
+        purifiers = [d for d in devices if d.get("categoryName") == CATEGORY_NAME]
+        for device in purifiers:
+            # Device requests are sent to the region of the device's place.
+            device.setdefault("placeId", place.get("placeId"))
+            device["region"] = place.get("region") or DEFAULT_REGION
+        return purifiers
 
     async def _get_purifiers(self) -> list[dict[str, Any]]:
         """Get all purifiers linked to Coway account."""
@@ -142,7 +145,7 @@ class CowayDataClient(CowayMaintenanceClient):
         return purifiers
 
     async def _discover(self) -> list[dict[str, Any]]:
-        """Enrich inventory once for both the batch and device interfaces."""
+        """List the account's purifiers for both the batch and device interfaces."""
 
         LOGGER.debug("Getting purifiers data")
         purifiers = await self._get_purifiers()
@@ -150,28 +153,6 @@ class CowayDataClient(CowayMaintenanceClient):
             raise NoPurifiers(
                 "No purifiers found for any IoCare+ places associated with the account."
             )
-
-        # Fetch IoT device list for fields the place listing doesn't return.
-        iot_by_barcode = await self._get_iot_devices_by_barcode()
-        for dev in purifiers:
-            serial = dev.get("deviceSerial") or dev.get("barcode", "")
-            iot_dev = iot_by_barcode.get(serial, {})
-            for key in (
-                "dvcBrandCd",
-                "dvcTypeCd",
-                "ordNo",
-                "sellTypeCd",
-                "admdongCd",
-                "stationCd",
-                "selfManageYn",
-                "comType",
-                "prodName",
-                "prodNameFull",
-                "wifiType",
-            ):
-                if (key not in dev or dev[key] is None) and key in iot_dev:
-                    dev[key] = iot_dev[key]
-
         return purifiers
 
     async def _get_purifiers_data(self) -> PurifierData:
@@ -236,43 +217,47 @@ class CowayDataClient(CowayMaintenanceClient):
         return rows
 
     async def _build_purifier_from_device(self, attr: DeviceAttributes) -> CowayPurifier:
-        """Fetch all data sources for one device concurrently and build it."""
+        """Read one device from the documented endpoints and build it."""
         nick = attr.name
         serial = attr.device_id
         if not serial:
             raise CowayError(f"Purifier {nick} has neither a serial number nor a barcode.")
         place_id = str(attr.place_id or "")
 
-        # IoT JSON API (status + air quality) and the supplies list are
-        # independent, so fetch them in parallel.
-        # Drain all requests before token recovery so no stale work remains
-        # in flight when the next attempt starts.
-        results = await asyncio.gather(
-            self._get_iot_device_control(attr),
-            self._optional(self._get_iot_air_home(attr), {}),
-            self._optional(self._filter_snapshot(place_id, serial, nick or serial), []),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, ACCOUNT_ERRORS):
-                raise result
-        control_data, air_data, filter_info = results
-        if isinstance(control_data, BaseException):
-            raise control_data
-        if isinstance(air_data, BaseException):
-            raise air_data
-        if isinstance(filter_info, BaseException):
-            raise filter_info
-
-        parsed_info = extract_iot_parsed_info(control_data, air_data, {})
-
-        # Supplies can be empty or incomplete. Preserve valid air/home readings.
-        for key, details in build_filter_dict(filter_info).items():
-            parsed_info["filter_info"].setdefault(key, {}).update(
-                {k: v for k, v in details.items() if v is not None}
+        # Coway asks to check the connection first: an offline device
+        # answers the other endpoints with stale values or an error code.
+        connected = await self._optional(self._get_connection(attr), None)
+        if connected is False:
+            cached = self._filters.get((place_id, serial))
+            filter_info = cached[1] if cached else []
+            parsed_info = extract_parsed_info({}, {}, False)
+        else:
+            # Models that only report a grade carry it in the status, so
+            # their air quality endpoint is not read at all.
+            grade_only = capabilities_for(attr).particle_grade_only
+            # Drain all requests before token recovery so no stale work
+            # remains in flight when the next attempt starts.
+            results = await asyncio.gather(
+                self._get_status(attr),
+                _nothing() if grade_only else self._optional(self._get_air_quality(attr), {}),
+                self._optional(self._filter_snapshot(place_id, serial, nick or serial), []),
+                self._optional(self._get_timer(attr), {}),
+                return_exceptions=True,
             )
-        purifier = build_purifier(replace(attr), parsed_info, raw_filters=filter_info)
-        return purifier
+            for result in results:
+                if isinstance(result, ACCOUNT_ERRORS):
+                    raise result
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            status_data, air_data, filter_info, timer_data = results
+            if air_data is None:
+                # The air quality endpoint reported the device offline.
+                connected, air_data = False, {}
+            parsed_info = extract_parsed_info(status_data, air_data, connected, timer_data)
+
+        parsed_info["filter_info"] = build_filter_dict(filter_info)
+        return build_purifier(replace(attr), parsed_info, raw_filters=filter_info)
 
     async def _fetch_filter_status(
         self, place_id: str, serial: str, name: str
@@ -282,13 +267,7 @@ class CowayDataClient(CowayMaintenanceClient):
         await self._check_token()
 
         url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/{place_id}/devices/{serial}/supplies"
-        headers = {
-            "region": "NUS",
-            "accept": "application/json, text/plain, */*",
-            "authorization": f"Bearer {self.access_token}",
-            "accept-language": Header.COWAY_LANGUAGE,
-            "user-agent": Header.USER_AGENT,
-        }
+        headers = self._build_auth_header(region=self._place_region(place_id))
         params = {
             "membershipYn": "N",
             "langCd": Header.ACCEPT_LANG,
@@ -303,109 +282,65 @@ class CowayDataClient(CowayMaintenanceClient):
             row for row in supplies if row.get("filterRemainStatus") not in ("NONE", "UNAVAILABLE")
         ]
 
-    async def _get_iot_devices_by_barcode(self) -> dict[str, dict[str, Any]]:
-        """Return the IoT device list keyed by barcode, cached for an hour.
-
-        The discovery fields it supplies (brand/type codes, order number)
-        are effectively static, so refetching them on every poll is waste.
-        An empty result is not cached, so transient failures retry on the
-        next poll.
-        """
-
-        now = datetime.now(UTC)
-        if (
-            self._iot_devices_by_barcode is not None
-            and self._iot_devices_cached_at is not None
-            and (now - self._iot_devices_cached_at).total_seconds() < IOT_DEVICES_CACHE_INTERVAL
-        ):
-            LOGGER.debug("IoT user-devices cache is fresh. Skipping fetch.")
-            return self._iot_devices_by_barcode
-
-        iot_devices = await self._optional(self._get_iot_user_devices(), [])
-        by_barcode = {d["barcode"]: d for d in iot_devices if "barcode" in d}
-        if by_barcode:
-            self._iot_devices_by_barcode = by_barcode
-            self._iot_devices_cached_at = now
-        return by_barcode
-
-    async def _get_iot_user_devices(self) -> list[dict[str, Any]]:
-        """Fetch the IoT device list which contains ordNo, dvcBrandCd, etc."""
-
-        await self._check_token()
-
-        url = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_USER_DEVICES}"
-        params = {"pageIndex": "0", "pageSize": "100"}
-        response = await self._get_iot_endpoint(url, params, trcode=TrCode.USER_DEVICES)
-        if "error" in response:
-            LOGGER.debug("IoT user-devices unavailable")
-            return []
-        return dict_rows(response_data(response).get("deviceInfos"))
-
-    # ------------------------------------------------------------------
-    # IoT JSON API methods
-    # ------------------------------------------------------------------
+    def _place_region(self, place_id: str) -> str:
+        """Return the region of a place, as the places list reported it."""
+        for place in self.places or []:
+            if str(place.get("placeId")) == place_id and place.get("region"):
+                return str(place["region"])
+        return DEFAULT_REGION
 
     @staticmethod
     def _build_device_attr(dev: dict[str, Any]) -> DeviceAttributes:
-        """Build a DeviceAttributes from a raw device dict for IoT API calls."""
+        """Build a DeviceAttributes from a row of the place's device list."""
         return DeviceAttributes(
             device_id=dev.get("deviceSerial") or dev.get("barcode"),
             model=None,
             model_code=dev.get("productModel") or dev.get("dvcModel"),
-            code=dev.get("prodType"),
+            code=dev.get("modelCode") or dev.get("prodType"),
             name=dev.get("dvcNick"),
-            product_name=dev.get("prodName"),
             place_id=dev.get("placeId"),
-            dvc_brand_cd=dev.get("dvcBrandCd"),
-            dvc_type_cd=dev.get("dvcTypeCd"),
-            prod_name_full=dev.get("prodNameFull"),
-            order_no=dev.get("ordNo"),
-            sell_type_cd=dev.get("sellTypeCd"),
-            admdong_cd=dev.get("admdongCd"),
-            station_cd=dev.get("stationCd"),
-            self_manage_yn=dev.get("selfManageYn"),
-            mqtt_device=dev.get("comType") == "WIFI" or dev.get("wifiType") is not None,
+            region=dev.get("region"),
         )
 
-    @staticmethod
-    def _iot_device_params(attr: DeviceAttributes) -> dict[str, str]:
-        """Build the query-string params the IoT API endpoints require."""
-        return {
-            "devId": attr.device_id or "",
-            "barcode": attr.device_id or "",
-            "mqttDevice": str(attr.mqtt_device).lower(),
-            "dvcBrandCd": attr.dvc_brand_cd or "",
-            "dvcTypeCd": attr.dvc_type_cd or "",
-            "deviceType": attr.dvc_type_cd or "",
-            "prodName": attr.product_name or "",
-            "orderNo": attr.order_no or "",
-            "membershipYn": "N",
-            "selfYn": attr.self_manage_yn or "N",
-            "sellTypeCd": attr.sell_type_cd or "",
-            "admdongCd": attr.admdong_cd or "",
-            "stationCd": attr.station_cd or "",
-        }
-
-    async def _get_iot_device_control(self, attr: DeviceAttributes) -> dict[str, Any]:
-        """Fetch device control/status data via the IoT JSON API."""
+    async def _get_device(
+        self, attr: DeviceAttributes, base: str, leaf: str, **params: str
+    ) -> dict[str, Any]:
+        """GET one documented device endpoint and return its ``data``."""
 
         await self._check_token()
-
-        url = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_DEVICE_CONTROL}/{attr.device_id}/control"
-        params = self._iot_device_params(attr)
-        response = await self._get_iot_endpoint(url, params, trcode=TrCode.DEVICE_CONTROL)
+        url = f"{Endpoint.BASE_URI}{base}/{attr.device_id}/{leaf}"
+        headers = self._build_auth_header(region=attr.region or DEFAULT_REGION)
+        response = await self._get_endpoint(url, headers, params or None)
         if "error" in response:
-            raise CowayError(f"IoT control-status failed for {attr.name}: {response['error']}")
+            raise CowayError(f"Could not read {leaf} for a purifier: {response['error']}")
         return response_data(response)
 
-    async def _get_iot_air_home(self, attr: DeviceAttributes) -> dict[str, Any]:
-        """Fetch air-quality home data via the IoT JSON API."""
+    async def _get_connection(self, attr: DeviceAttributes) -> bool | None:
+        """Return whether the device is connected to the Coway server."""
+        connected = (await self._get_device(attr, Endpoint.DEVICES, "connection")).get(
+            "isConnection"
+        )
+        return connected if isinstance(connected, bool) else None
 
-        await self._check_token()
+    async def _get_status(self, attr: DeviceAttributes) -> dict[str, Any]:
+        """Fetch power, mode, fan speed and the air quality grade."""
+        return await self._get_device(attr, Endpoint.DEVICES, "status")
 
-        url = f"{Endpoint.IOT_BASE_URI}{Endpoint.IOT_AIR_HOME}/{attr.device_id}/home"
-        params = self._iot_device_params(attr)
-        response = await self._get_iot_endpoint(url, params, trcode=TrCode.AIR_HOME)
-        if "error" in response:
-            raise CowayError(f"IoT air home failed for {attr.name}: {response['error']}")
-        return response_data(response)
+    async def _get_air_quality(self, attr: DeviceAttributes) -> dict[str, Any] | None:
+        """Fetch the sensor readings, or None when Coway reports the device offline."""
+        region = attr.region or DEFAULT_REGION
+        try:
+            return await self._get_device(attr, Endpoint.AIR_DEVICES, "iaq-info", region=region)
+        except ResultCodeError as err:
+            if err.code == DEVICE_OFFLINE:
+                return None
+            raise
+
+    async def _get_timer(self, attr: DeviceAttributes) -> dict[str, Any]:
+        """Fetch the off timer."""
+        return await self._get_device(attr, Endpoint.AIR_DEVICES, "timer")
+
+
+async def _nothing() -> dict[str, Any]:
+    """Stand in for a request that is not sent."""
+    return {}

@@ -38,11 +38,11 @@ class TestSetLightMode:
         with pytest.raises(CowayError, match="light mode"):
             await PurifierDevice(client, sample_device).set_light_mode(LightMode.ON)
 
-    async def test_iot_style_success_code_accepted(self, sample_device):
+    async def test_result_code_success_code_accepted(self, sample_device):
         client = _mock_control_client({"code": "S1000", "message": "OK", "data": {}})
         await PurifierDevice(client, sample_device).set_light_mode(LightMode.OFF)
 
-    async def test_iot_style_error_code_raises(self, sample_device):
+    async def test_result_code_error_code_raises(self, sample_device):
         client = _mock_control_client({"code": "E4000", "message": "invalid attribute"})
         with pytest.raises(CowayError, match="E4000"):
             await PurifierDevice(client, sample_device).set_light_mode(LightMode.OFF)

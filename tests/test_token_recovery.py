@@ -15,27 +15,25 @@ from tests.fakes import (
     DEFAULT_PLACE,
     PLACES_URL,
     POLL_COMMAND_URL,
-    POLL_CONTROL_URL,
+    POLL_STATUS_URL,
     FakeResponse,
     FakeSession,
     FakeTokenProvider,
     add_account_routes,
     add_poll_routes,
+    status_ok,
 )
 
 EXPIRED = FakeResponse(status=401, json_data={"message": ErrorMessages.EXPIRED_TOKEN})
 # Coway sometimes refuses a token with a 200 status and an error body.
 REFUSED_WITH_200 = FakeResponse(json_data={"error": {"message": ErrorMessages.TOKEN_AUTH_ERROR}})
-CONTROL_OK = FakeResponse(
-    json_data={"data": {"controlStatus": {"0001": "1", "0002": "1"}, "netStatus": True}}
-)
+STATUS_OK = status_ok()
 ATTR = DeviceAttributes(
     device_id="S1",
     model=None,
     model_code=None,
     code=None,
     name="Bedroom",
-    product_name=None,
     place_id="p1",
 )
 
@@ -76,7 +74,7 @@ class TestPollRecovery:
         self, fake_session, caplog, refusal
     ):
         add_poll_routes(fake_session)
-        fake_session.add("get", POLL_CONTROL_URL, refusal, CONTROL_OK)
+        fake_session.add("get", POLL_STATUS_URL, refusal, STATUS_OK)
         host = _Host()
         client = _client(fake_session, host)
 
@@ -87,14 +85,14 @@ class TestPollRecovery:
         assert client.access_token == "acc-new"
         assert host.rejected == ["acc-old"]
         sent = [
-            r["headers"]["authorization"] for r in fake_session.requests("get", POLL_CONTROL_URL)
+            r["headers"]["authorization"] for r in fake_session.requests("get", POLL_STATUS_URL)
         ]
         assert sent == ["Bearer acc-old", "Bearer acc-new"]
         assert "rejected the access token" in caplog.text
 
     async def test_token_rejected_again_after_renewal_is_not_auth_error(self, fake_session):
         add_poll_routes(fake_session)
-        fake_session.add("get", POLL_CONTROL_URL, EXPIRED)
+        fake_session.add("get", POLL_STATUS_URL, EXPIRED)
         host = _Host()
         client = _client(fake_session, host)
 
@@ -105,11 +103,11 @@ class TestPollRecovery:
         # caller to re-authenticate.
         assert not isinstance(info.value, AuthError)
         assert host.rejected == ["acc-old"]
-        assert len(fake_session.requests("get", POLL_CONTROL_URL)) == 2
+        assert len(fake_session.requests("get", POLL_STATUS_URL)) == 2
 
     async def test_recovery_without_a_callback_asks_the_provider_again(self, fake_session):
         add_poll_routes(fake_session)
-        fake_session.add("get", POLL_CONTROL_URL, EXPIRED, CONTROL_OK)
+        fake_session.add("get", POLL_STATUS_URL, EXPIRED, STATUS_OK)
         provider = FakeTokenProvider("acc-old")
         client = CowayClient(provider, session=fake_session, timezone="UTC")
         client.access_token = "acc-old"
@@ -120,7 +118,7 @@ class TestPollRecovery:
         assert data.purifiers["S1"].is_on is True
         # Same token both times: nothing told the provider to renew it.
         sent = [
-            r["headers"]["authorization"] for r in fake_session.requests("get", POLL_CONTROL_URL)
+            r["headers"]["authorization"] for r in fake_session.requests("get", POLL_STATUS_URL)
         ]
         assert sent == ["Bearer acc-old", "Bearer acc-old"]
 
@@ -251,7 +249,7 @@ class TestLogsWithoutSecrets:
     async def test_login_poll_and_recovery_logs_never_contain_a_token(self, fake_session, caplog):
         add_account_routes(fake_session)
         add_poll_routes(fake_session)
-        fake_session.add("get", POLL_CONTROL_URL, EXPIRED, CONTROL_OK)
+        fake_session.add("get", POLL_STATUS_URL, EXPIRED, STATUS_OK)
         host = _Host("acc-old", "acc-new")
         client = CowayClient(
             host.provider,

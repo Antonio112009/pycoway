@@ -10,7 +10,7 @@ from .account.device_flow import (
     TokensUpdatedCallback,
 )
 from .client import CowayClient
-from .constants import CommandCode, LightMode, SensorCode, SensorKey
+from .constants import CommandCode, LightMode
 from .devices.capabilities import DeviceCapabilities, capabilities_for
 from .devices.collection import DeviceCollection, PurifierDevice
 from .devices.models import CowayPurifier, DeviceAttributes, FilterInfo, PurifierData
@@ -55,8 +55,6 @@ __all__ = [
     "NoPurifiers",
     "PurifierData",
     "RateLimited",
-    "SensorCode",
-    "SensorKey",
     "ServerMaintenance",
     "SessionExpired",
     "TokenRejected",

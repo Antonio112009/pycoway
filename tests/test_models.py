@@ -1,5 +1,7 @@
 """Tests for device models dataclasses."""
 
+from dataclasses import fields
+
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, FilterInfo, PurifierData
 
 
@@ -74,26 +76,16 @@ class TestDeviceAttributes:
             model_code="MC-250S",
             code="C250",
             name="Living Room",
-            product_name="Airmega 250S",
             place_id="P1",
+            region="EUR",
         )
         assert attr.device_id == "D1"
         assert attr.model == "AIRMEGA 250S"
         assert attr.model_code == "MC-250S"
         assert attr.code == "C250"
         assert attr.name == "Living Room"
-        assert attr.product_name == "Airmega 250S"
         assert attr.place_id == "P1"
-        # Extended fields default to None/False
-        assert attr.dvc_brand_cd is None
-        assert attr.dvc_type_cd is None
-        assert attr.prod_name_full is None
-        assert attr.order_no is None
-        assert attr.sell_type_cd is None
-        assert attr.admdong_cd is None
-        assert attr.station_cd is None
-        assert attr.self_manage_yn is None
-        assert attr.mqtt_device is False
+        assert attr.region == "EUR"
 
     def test_none_fields(self):
         attr = DeviceAttributes(
@@ -102,50 +94,34 @@ class TestDeviceAttributes:
             model_code=None,
             code=None,
             name=None,
-            product_name=None,
             place_id=None,
         )
         assert attr.device_id is None
         assert attr.name is None
+        # The region is optional: device requests fall back to the default.
+        assert attr.region is None
 
-    def test_iot_extended_fields(self):
-        attr = DeviceAttributes(
-            device_id="FAKE0TEST0000000001",
-            model="AP-1234X(TEST_MODEL)",
-            model_code="AP-1234X",
-            code="02EUZ",
-            name="Test Purifier",
-            product_name="AIRMEGA",
-            place_id=None,
-            dvc_brand_cd="MG",
-            dvc_type_cd="004",
-            prod_name_full="AIRMEGA Test",
-            order_no="ORD0TEST0001",
-            sell_type_cd="1",
-            admdong_cd="GB",
-            station_cd="GB",
-            self_manage_yn="N",
-            mqtt_device=True,
-        )
-        assert attr.dvc_brand_cd == "MG"
-        assert attr.dvc_type_cd == "004"
-        assert attr.prod_name_full == "AIRMEGA Test"
-        assert attr.order_no == "ORD0TEST0001"
-        assert attr.sell_type_cd == "1"
-        assert attr.admdong_cd == "GB"
-        assert attr.station_cd == "GB"
-        assert attr.self_manage_yn == "N"
-        assert attr.mqtt_device is True
+    def test_fields_are_exactly_the_documented_ones(self):
+        assert [f.name for f in fields(DeviceAttributes)] == [
+            "device_id",
+            "model",
+            "model_code",
+            "code",
+            "name",
+            "place_id",
+            "region",
+        ]
 
     def test_equality(self):
-        a = DeviceAttributes("D1", "M", "MC", "C", "N", "P", "PL")
-        b = DeviceAttributes("D1", "M", "MC", "C", "N", "P", "PL")
+        a = DeviceAttributes("D1", "M", "MC", "C", "N", "PL", "NUS")
+        b = DeviceAttributes("D1", "M", "MC", "C", "N", "PL", "NUS")
         assert a == b
+        assert a != DeviceAttributes("D1", "M", "MC", "C", "N", "PL", "EUR")
 
 
 class TestCowayPurifier:
     def test_construction(self):
-        attr = DeviceAttributes("D1", "M", "MC", "C", "N", "P", "PL")
+        attr = DeviceAttributes("D1", "M", "MC", "C", "N", "PL")
         purifier = CowayPurifier(
             device_attr=attr,
             network_status=True,
@@ -167,8 +143,6 @@ class TestCowayPurifier:
             particulate_matter_2_5=15,
             particulate_matter_10=25,
             carbon_dioxide=450,
-            volatile_organic_compounds=10,
-            air_quality_index=50,
             pre_filter_change_frequency=112,
             smart_mode_sensitivity=3,
             filters=None,
@@ -178,10 +152,15 @@ class TestCowayPurifier:
         assert purifier.device_attr.device_id == "D1"
         assert purifier.pre_filter_pct == 80
 
+    def test_removed_readings_are_gone(self):
+        names = {f.name for f in fields(CowayPurifier)}
+        assert "volatile_organic_compounds" not in names
+        assert "air_quality_index" not in names
+
 
 class TestPurifierData:
     def test_purifiers_dict(self):
-        attr = DeviceAttributes("D1", "M", "MC", "C", "N", "P", "PL")
+        attr = DeviceAttributes("D1", "M", "MC", "C", "N", "PL")
         purifier = CowayPurifier(
             device_attr=attr,
             network_status=None,
@@ -203,8 +182,6 @@ class TestPurifierData:
             particulate_matter_2_5=None,
             particulate_matter_10=None,
             carbon_dioxide=None,
-            volatile_organic_compounds=None,
-            air_quality_index=None,
             pre_filter_change_frequency=None,
             smart_mode_sensitivity=None,
             filters=None,

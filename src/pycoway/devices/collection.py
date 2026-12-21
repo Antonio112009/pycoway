@@ -48,7 +48,7 @@ class PurifierDevice:
     async def control_status(self) -> dict[str, Any]:
         """Read the device control payload without fetching air or filter data."""
         return await self._client._with_token_recovery(
-            lambda: self._client._get_iot_device_control(self.attributes)
+            lambda: self._client._get_status(self.attributes)
         )
 
     async def _send(self, code: CommandCode, value: str, label: str) -> None:
