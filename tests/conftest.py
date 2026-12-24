@@ -12,6 +12,20 @@ from pycoway.devices.models import DeviceAttributes  # noqa: E402
 from tests.fakes import FakeSession  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test that would open a real connection.
+
+    AssertionError is outside the ``CowayError`` hierarchy, so the client's
+    own error handling cannot swallow it and let the test pass.
+    """
+
+    async def refuse(self: object, method: str, url: object, **kwargs: object) -> None:
+        raise AssertionError(f"test tried a real {method} request")
+
+    monkeypatch.setattr("aiohttp.ClientSession._request", refuse)
+
+
 @pytest.fixture
 def fake_session() -> FakeSession:
     """A FakeSession to hand to a client via ``session=``."""
@@ -27,7 +41,6 @@ def sample_device() -> DeviceAttributes:
         model_code="AIRMEGA-250S",
         code=None,
         name="Living Room",
-        product_name=None,
         place_id="place-001",
     )
 
@@ -36,24 +49,8 @@ def sample_device() -> DeviceAttributes:
 def sample_parsed_info() -> dict:
     """Parsed purifier info matching extract_parsed_info output structure."""
     return {
-        "device_info": {
-            "productName": "AIRMEGA 250S",
-            "modelCode": "MC-250S",
-            "prodName": "Airmega 250S",
-        },
-        "mcu_info": {"currentMcuVer": "2.0.1"},
-        "network_info": {"wifiConnected": True},
-        "sensor_info": {
-            "0001": 15,
-            "0002": 25,
-            "0007": 300,
-            "0011": 20,
-            "0012": 30,
-            "0013": 40,
-            "CO2_IDX": 450,
-            "VOCs_IDX": 10,
-            "IAQ": 50,
-        },
+        "connected": True,
+        "sensor_info": {"pm_2_5": 15, "pm_10": 25, "co2": 450},
         "status_info": {
             "0001": 1,
             "0002": 1,
@@ -63,7 +60,7 @@ def sample_parsed_info() -> dict:
             "0024": 0,
             "000A": 3,
         },
-        "aq_grade": {"iaqGrade": 1},
+        "aq_grade": 1,
         "filter_info": {
             "pre-filter": {"filterRemain": 80, "replaceCycle": 112},
             "max2": {"filterRemain": 65},

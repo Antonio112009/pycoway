@@ -1,7 +1,6 @@
 """Tests for purifier control commands."""
 
 import json
-from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -12,7 +11,7 @@ from pycoway.client import CowayClient
 from pycoway.constants import CommandCode, Endpoint, LightMode
 from pycoway.devices.control import CowayControlClient
 from pycoway.exceptions import CowayConnectionError, CowayError
-from tests.fakes import FakeResponse
+from tests.fakes import FakeResponse, FakeTokenProvider
 
 
 def _mock_control_client(response) -> CowayControlClient:
@@ -39,11 +38,11 @@ class TestSetLightMode:
         with pytest.raises(CowayError, match="light mode"):
             await PurifierDevice(client, sample_device).set_light_mode(LightMode.ON)
 
-    async def test_iot_style_success_code_accepted(self, sample_device):
+    async def test_result_code_success_code_accepted(self, sample_device):
         client = _mock_control_client({"code": "S1000", "message": "OK", "data": {}})
         await PurifierDevice(client, sample_device).set_light_mode(LightMode.OFF)
 
-    async def test_iot_style_error_code_raises(self, sample_device):
+    async def test_result_code_error_code_raises(self, sample_device):
         client = _mock_control_client({"code": "E4000", "message": "invalid attribute"})
         with pytest.raises(CowayError, match="E4000"):
             await PurifierDevice(client, sample_device).set_light_mode(LightMode.OFF)
@@ -79,11 +78,7 @@ class TestControlTransport:
     """Control commands through the real request path with a fake session."""
 
     def _client(self, fake_session) -> CowayClient:
-        client = CowayClient("email@example.com", "password", session=fake_session)
-        client.access_token = "acc"
-        client.refresh_token = "ref"
-        client.token_expiration = datetime.now(UTC) + timedelta(hours=1)
-        return client
+        return CowayClient(FakeTokenProvider("acc"), session=fake_session)
 
     async def test_power_command_posts_expected_body(self, fake_session, sample_device):
         url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-status"
@@ -95,11 +90,39 @@ class TestControlTransport:
         (call,) = fake_session.requests("post", url)
         assert json.loads(call["data"]) == {
             "attributes": {"0001": "1"},
-            "isMultiControl": False,
             "refreshFlag": False,
         }
         assert call["headers"]["authorization"] == "Bearer acc"
         assert call["headers"]["region"] == "NUS"
+
+    async def test_commands_carry_the_region_of_the_place(self, fake_session, sample_device):
+        sample_device.region = "EUR"
+        base = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123"
+        for leaf in ("control-status", "control-param"):
+            fake_session.add("post", f"{base}/{leaf}", FakeResponse(json_data={"code": "S1000"}))
+        device = PurifierDevice(self._client(fake_session), sample_device)
+
+        await device.set_power(True)
+        await device.set_prefilter_cycle(2)
+
+        for leaf in ("control-status", "control-param"):
+            (call,) = fake_session.requests("post", f"{base}/{leaf}")
+            assert call["headers"]["region"] == "EUR"
+
+    async def test_status_report_request(self, fake_session, sample_device):
+        url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-status"
+        fake_session.add("post", url, FakeResponse(json_data={"code": "S1000"}))
+
+        await PurifierDevice(self._client(fake_session), sample_device).request_status_report()
+
+        (call,) = fake_session.requests("post", url)
+        assert json.loads(call["data"]) == {"refreshFlag": True}
+
+    async def test_status_report_refused_while_offline(self, fake_session, sample_device):
+        url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-status"
+        fake_session.add("post", url, FakeResponse(json_data={"code": "F1014"}))
+        with pytest.raises(CowayError, match="F1014"):
+            await PurifierDevice(self._client(fake_session), sample_device).request_status_report()
 
     async def test_connection_failure_raises_coway_connection_error(
         self, fake_session, sample_device

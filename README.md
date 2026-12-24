@@ -15,8 +15,9 @@
 - Device control: power, fan speed, light, timers, modes, button lock, and more
 - Air-quality readings: PM2.5, PM10, CO2, VOC, AQI
 - Filter health monitoring: pre-filter, MAX2, and odor filter with detailed supply info
-- Unified data from three API sources: IoT JSON, legacy REST, and HTML scrape
+- Reads only the IoCare+ endpoints Coway documents for third-party integrations
 - Automatic token and session management
+- Coway ID sign-in with the OAuth 2.0 device flow. The library never handles a password
 - Automated tests on Python 3.14 and 3.15
 - Automated semantic version bumping, GitHub releases, and PyPI publishing
 
@@ -24,11 +25,12 @@
 
 - Python 3.14 or 3.15 (both tested in CI)
 - A Coway IoCare account with at least one registered purifier
+- A Coway ID `client_id` issued by Coway for your application
 
 ## Installation
 
 ```bash
-pip install "pycoway>=4,<5"
+pip install "pycoway>=5,<6"
 ```
 
 For local development:
@@ -41,47 +43,39 @@ pip install -e ".[dev]"
 
 ## Quick Start
 
+Sign in once with the [device flow](#signing-in-with-coway-id-device-flow) and
+keep the tokens. After that:
+
 ```python
 import asyncio
 
-from pycoway import CowayClient
+from pycoway import CowayClient, CowayDeviceFlow, DeviceFlowAuth, DeviceFlowTokens
 
 
 async def main() -> None:
-    async with CowayClient("email@example.com", "password") as client:
-        await client.login()
+    flow = CowayDeviceFlow(client_id, device_id=installation_uuid)
+    auth = DeviceFlowAuth(flow, DeviceFlowTokens.from_dict(load()), on_tokens_updated=save_tokens)
+    async with CowayClient.from_device_flow(auth) as client:
         data = await client.devices.refresh()
 
         for device_id, purifier in data.purifiers.items():
             print(f"{purifier.device_attr.name} ({device_id})")
             print(f"  Power: {'On' if purifier.is_on else 'Off'}")
             print(f"  Fan Speed: {purifier.fan_speed}")
-            print(f"  PM2.5: {purifier.particulate_matter_2_5}")
-            print(f"  AQI: {purifier.air_quality_index}")
+            print(f"  PM10: {purifier.particulate_matter_10}")
+            print(f"  Air quality grade: {purifier.aq_grade}")
+    await flow.close()
 
 
 asyncio.run(main())
 ```
-
-## Skipping Password Change Prompt
-
-Coway requires users to change their password every 60 days. If the password hasn't been updated within that window, the API returns a password-change form instead of completing login, causing a `PasswordExpired` exception.
-
-To skip this prompt and continue logging in without changing your password, set `skip_password_change` to `True` before calling `login()`:
-
-```python
-client = CowayClient("email@example.com", "password", skip_password_change=True)
-await client.login()
-```
-
-> **Note:** This does not disable the Coway password policy — it simply submits the "change next time" option on the password-change page so login can proceed.
 
 ## Timezone
 
 Coway expects the account's IANA timezone with some requests. Pass it as `timezone`; otherwise pycoway detects the system timezone on first use from `TZ`, `/etc/timezone` or `/etc/localtime`. That detection reads files, so async applications should pass the timezone instead to keep blocking I/O out of the event loop (Home Assistant has it as `hass.config.time_zone`):
 
 ```python
-client = CowayClient("email@example.com", "password", timezone="Europe/London")
+client = CowayClient.from_device_flow(auth, timezone="Europe/London")
 ```
 
 ## Device control
@@ -121,6 +115,34 @@ if device_id in data.purifiers:
 Commands leave the last snapshot intact. Call `await device.refresh()` to read
 back the state after the change has reached the purifier.
 
+## Migrating from 4.x to 5.0
+
+Version 5 removes the password login and reads device state only from the
+endpoints Coway documents for third-party integrations. Coway moved third-party integrations to
+the Coway ID device flow, so the client now only works with a token provider.
+Use `pycoway<5` for as long as you depend on the password login.
+
+| 4.x | 5.0 |
+|---|---|
+| `CowayClient(username, password)` | `CowayClient.from_device_flow(auth)`, or `CowayClient(token_provider)` |
+| `skip_password_change=True` | Removed. No password is involved |
+| `PasswordExpired` | Removed |
+| `AuthError` for wrong credentials | `SessionExpired` (an `AuthError`) when the sign-in has ended |
+| `client.refresh_token`, `client.token_expiration`, `client.check_token` | Removed. `DeviceFlowAuth.tokens` holds the tokens |
+| `purifier.mcu_version`, `purifier.lux_sensor` | Removed. Coway does not serve them to device-flow tokens |
+| `DeviceAttributes.html_model_code`, `DeviceCapabilities.inverted_lux` | Removed |
+| `purifier.volatile_organic_compounds`, `purifier.air_quality_index` | Removed. No documented endpoint returns them |
+| PM2.5 and PM10 on the 400S, 300S, Mighty S and C-Mighty | `None`. Use `aq_grade` |
+| `DeviceAttributes.product_name`, `prod_name_full` and the IoT discovery fields | Removed. `model_code` holds the product model, for example `AP-2015E`, and `code` the model code |
+| `SensorCode`, `SensorKey` | Removed |
+| `device.control_status()` | Returns the data of the status endpoint |
+| `device.set_mode("eco")` while the purifier reports eco | Only on models that list `eco` in `capabilities.modes` |
+| `device.set_button_lock()` on any model | `ValueError` unless `capabilities.button_lock` |
+
+`CowayClient.from_token_provider(...)` and `on_token_rejected` work as before.
+`client.login()` still exists: it loads the token, the country code and the
+places, and `client.email` holds the account's email afterwards.
+
 ## Migrating from 3.x to 4.0
 
 Version 4 removes the client-level device methods without a deprecation period.
@@ -158,7 +180,6 @@ Each `CowayPurifier` includes:
 | Field | Type | Description |
 |---|---|---|
 | `device_attr` | `DeviceAttributes` | Device ID, model, name, place ID |
-| `mcu_version` | `str \| None` | Firmware version |
 | `network_status` | `bool \| None` | Network connectivity |
 
 ### Control State
@@ -173,22 +194,19 @@ Each `CowayPurifier` includes:
 | `fan_speed` | `int \| None` | Fan speed level |
 | `light_on` | `bool \| None` | Light state |
 | `light_mode` | `int \| None` | Device-specific light mode |
-| `button_lock` | `int \| None` | Button lock state |
+| `button_lock` | `int \| None` | Button lock state. Airmega 250S only |
 | `smart_mode_sensitivity` | `int \| None` | Smart mode sensitivity level |
 | `timer` | `int \| None` | Configured off timer |
-| `timer_remaining` | `int \| None` | Remaining timer (minutes) |
+| `timer_remaining` | `int \| None` | Minutes left at the purifier's last report |
 
 ### Air Quality
 
 | Field | Type | Description |
 |---|---|---|
-| `particulate_matter_2_5` | `int \| None` | PM2.5 (μg/m³) |
-| `particulate_matter_10` | `int \| None` | PM10 (μg/m³) |
+| `particulate_matter_2_5` | `int \| None` | PM2.5 (μg/m³). `None` on grade-only models |
+| `particulate_matter_10` | `int \| None` | PM10 (μg/m³). `None` on grade-only models |
 | `carbon_dioxide` | `int \| None` | CO₂ (ppm) |
-| `volatile_organic_compounds` | `int \| None` | VOC level |
-| `air_quality_index` | `int \| None` | AQI value |
-| `aq_grade` | `int \| None` | Air quality grade |
-| `lux_sensor` | `int \| None` | Ambient light sensor |
+| `aq_grade` | `int \| None` | Air quality grade, 1 (best) to 4 (worst), as the purifier calculates it |
 
 ### Filter Health
 
@@ -222,13 +240,41 @@ For the complete schema, see [`src/pycoway/devices/models.py`](src/pycoway/devic
 
 ## Data Sources
 
-`await client.devices.refresh()` combines three API sources automatically:
+`await client.devices.refresh()` reads these endpoints on
+`https://iocare.iotsvc.coway.com/api/v1`, the only host Coway supports for
+third-party integrations:
 
-| Source | Base URL | Provides |
-|---|---|---|
-| IoT JSON API | `iocareapi.iot.coway.com` | Device status, sensors, timer, air quality |
-| Legacy REST API | `iocare2.coway.com/api/proxy` | Rich filter data (descriptions, pollutants, dates) |
-| HTML Scrape | `iocare2.coway.com/en` | MCU firmware version, lux sensor |
+| Endpoint | Provides |
+|---|---|
+| `/com/places`, `/com/places/{placeId}/devices` | Places, their region and the purifiers in them |
+| `/com/devices/{serial}/connection` | Whether the purifier is online |
+| `/com/devices/{serial}/status` | Power, mode, fan speed, light, sensitivity, time remaining and the air quality grade |
+| `/air/devices/{serial}/iaq-info` | Sensor concentrations, on models that report them |
+| `/air/devices/{serial}/timer` | The off timer |
+| `/com/places/{placeId}/devices/{serial}/supplies` | Filter life, replacement dates and cycles |
+
+The connection is read first. While a purifier is offline nothing else is
+requested for it: `network_status` is `False`, the state fields are `None`
+and the last known filters are kept.
+
+**Grade-only models.** On the Airmega 400S (AP-2015E), 300S (AP-1515G),
+Mighty S (AP-1512HHS, AP-1519P) and C-Mighty the particle sensor reports
+relative values, not µg/m³. Coway asks integrations not to show them, so
+`particulate_matter_2_5` and `particulate_matter_10` are `None` there and
+`aq_grade` carries the grade that drives the indicator light.
+`purifier.capabilities.particle_grade_only` tells the two groups apart.
+
+**Polling.** Coway asks for at most one poll per purifier per minute.
+
+**Time remaining on the timer.** A purifier sends its status to Coway only when
+a state changes, so `timer_remaining` stands still in between. Call
+`await device.request_status_report()` to make the purifier report, then read it
+again. Coway asks to do this at most once a minute while a user is looking at
+the device, and at most once every ten minutes in the background.
+
+**Eco.** Some models, such as the 400S and 300S, enter eco on their own in auto
+mode. `eco_mode` is `True` then, but the mode can only be selected on models
+that list it in `device.capabilities.modes`.
 
 ## Exceptions
 
@@ -237,16 +283,19 @@ truncated responses. Invalid command arguments and unsupported modes can raise
 `ValueError` before a request is sent.
 
 ```python
-from pycoway import AuthError, CowayConnectionError, CowayError, PasswordExpired
+from pycoway import AuthError, CowayConnectionError, CowayError, SessionExpired
 ```
 
 | Exception | Description |
 |---|---|
 | `CowayError` | Base exception for all library errors |
 | `CowayConnectionError` | Network error talking to Coway (connection, timeout, payload); the aiohttp error is `__cause__` |
-| `AuthError` | Authentication failed: the credentials were rejected |
-| `TokenRejected` | Subclass of `AuthError`: Coway rejected the access token. The client logs in again and retries once on its own, so you normally won't see it; if the new token is rejected too, a plain `CowayError` is raised, since the credentials work |
-| `PasswordExpired` | Coway requires a password change |
+| `AuthError` | Authentication failed: the sign-in is not accepted |
+| `SessionExpired` | Subclass of `AuthError`: the device-flow sign-in is no longer valid and the user has to sign in again |
+| `DeviceFlowError` | The Coway ID device flow failed; `.error` holds the OAuth error code |
+| `AuthorizationDenied` | Subclass of `DeviceFlowError`: the user declined the sign-in |
+| `AuthorizationExpired` | Subclass of `DeviceFlowError`: the code ran out before it was approved |
+| `TokenRejected` | Subclass of `AuthError`: Coway rejected the access token. The client asks the token provider for a new token and retries once on its own, so you normally won't see it; if the new token is rejected too, a plain `CowayError` is raised |
 | `ServerMaintenance` | Coway API is under maintenance |
 | `RateLimited` | Coway temporarily blocked the account |
 | `NoPlaces` | No places configured in the IoCare account |
@@ -304,18 +353,75 @@ src/pycoway/
 ├── exceptions.py          # Public exception hierarchy
 ├── py.typed               # PEP 561 marker
 ├── account/
-│   ├── auth.py            # Authentication (login, token refresh)
+│   ├── auth.py            # Token provider handling and account setup
+│   ├── device_flow.py     # Coway ID device flow (sign-in, refresh, revoke)
 │   └── maintenance.py     # Server maintenance checks
 ├── devices/
 │   ├── collection.py      # DeviceCollection and PurifierDevice public API
 │   ├── capabilities.py    # Supported modes and controls by model
 │   ├── control.py         # Internal command transport
-│   ├── data.py            # Data fetching (legacy HTML + IoT JSON API)
+│   ├── data.py            # Data fetching from the IoCare+ device API
 │   ├── models.py          # Dataclasses (CowayPurifier, FilterInfo, PurifierData)
-│   └── parser.py          # HTML/JSON response parsing and normalisation
+│   └── parser.py          # Response parsing and normalisation
 └── transport/
     └── http.py            # HTTP base client with session management
 ```
+
+## Signing in with Coway ID (device flow)
+
+Coway ID supports the OAuth 2.0 device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)).
+The user approves the sign-in on their phone or in a browser, so the Coway
+password never reaches your application. You need a `client_id` issued by
+Coway for your application. PyCoway does not ship one.
+
+```python
+from pycoway import CowayClient, CowayDeviceFlow, DeviceFlowAuth, DeviceFlowTokens
+
+flow = CowayDeviceFlow(
+    client_id,
+    session=session,
+    device_id=installation_uuid,  # stable per installation
+    device_name="My application",  # shown on the approval screen
+)
+
+# 1. Show the code and the link (the complete link works as a QR code).
+authorization = await flow.request_authorization()
+print(authorization.user_code, authorization.verification_uri_complete)
+
+# 2. Wait until the user approves. Cancel the task to stop waiting.
+tokens = await flow.wait_for_tokens(authorization)
+save(tokens.as_dict())  # contains secrets
+
+
+# 3. Use the tokens. They are refreshed for you; save every update.
+async def on_tokens_updated(tokens: DeviceFlowTokens) -> None:
+    save(tokens.as_dict())
+
+
+auth = DeviceFlowAuth(flow, tokens, on_tokens_updated=on_tokens_updated)
+client = CowayClient.from_device_flow(auth, session=session, timezone="UTC")
+snapshot = await client.devices.refresh()
+```
+
+After a restart, rebuild the tokens with `DeviceFlowTokens.from_dict(saved)`.
+
+- **Save every update.** Coway rotates the refresh token. `on_tokens_updated`
+  is awaited before the new access token is used, so the newest refresh token
+  is stored first. A stale one ends the session.
+- **Account identifier.** `tokens.subject` is the stable Coway account id
+  (the `sub` claim of the ID token), suitable as a unique id.
+- **Reuse `device_id`.** Sending the same value again updates the existing
+  sign-in. A new value takes another of the account's sign-in slots.
+- **Signing out.** `await auth.revoke()` revokes the refresh token. It is
+  best effort and never raises.
+- **Errors.** `SessionExpired` means the user has to sign in again.
+  `AuthorizationDenied` and `AuthorizationExpired` end a pending sign-in.
+  `DeviceFlowError` covers everything else Coway ID refuses, with the OAuth
+  code in `.error`. Network failures stay `CowayConnectionError` and are safe
+  to retry.
+- **Not available.** Coway does not serve the MCU firmware version or the
+  lux sensor reading to device-flow tokens, so the library no longer has
+  those fields.
 
 ## Partial updates and token providers
 
@@ -328,14 +434,14 @@ inspect model-specific modes and lighting before issuing commands.
 Hosts managing their own token lifecycle can use
 CowayClient.from_token_provider(get_valid_token, session=session, timezone="UTC").
 Pass an async callable returning a current bearer token. If Coway refuses
-that token, the client logs in again once. Pass
+that token, the client asks the provider again and retries once. Pass
 `on_token_rejected=async_callback` to be told which token was refused before
 the provider is asked again, so the host can force a refresh instead of
 returning the same cached value. This adapter does
-not register an application or grant access. Coway device authorization is
-pending provider documentation. Password login remains available.
+not register an application or grant access. For Coway's own device
+authorization see the section above.
 
-Do not share raw login responses, URLs, account data or device identifiers.
+Do not share tokens, raw responses, URLs, account data or device identifiers.
 
 ## License
 

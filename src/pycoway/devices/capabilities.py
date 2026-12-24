@@ -14,23 +14,38 @@ class DeviceCapabilities:
     modes: tuple[str, ...] = ("auto", "night")
     light_modes: tuple[str, ...] = ("on", "off")
     fan_speeds: tuple[int, ...] = (1, 2, 3)
-    inverted_lux: bool = False
+    # The particulate sensor reports relative values. Coway asks integrations
+    # to show the grade the purifier calculates and never the raw number.
+    particle_grade_only: bool = False
+    # Key "0024". Coway asks integrations not to use it on the 400S.
+    button_lock: bool = False
+
+
+# Product models whose particulate sensor reports relative values: Airmega
+# 400S, 300S, Mighty S and C-Mighty, including their Bluetooth versions.
+GRADE_ONLY_MODELS = ("ap-2015e", "ap-1515g", "ap-1512hhs", "ap-1519p")
 
 
 def capabilities_for(device: DeviceAttributes) -> DeviceCapabilities:
-    """Match both model codes and regional product labels."""
-    for name in (device.model, device.model_code, device.product_name, device.prod_name_full):
+    """Match the product model and, where the account supplies it, the name."""
+    for name in (device.model, device.model_code):
         if not name:
             continue
         model = name.casefold()
-        if "1512" in model:
-            return DeviceCapabilities(modes=("auto", "eco"))
+        grade_only = any(code in model for code in GRADE_ONLY_MODELS)
+        if any(code in model for code in ("1512", "ap-1519p")):
+            return DeviceCapabilities(modes=("auto", "eco"), particle_grade_only=grade_only)
         if "250" in model or "ap-1720g" in model:
             return DeviceCapabilities(
                 modes=("auto", "night", "rapid"),
                 light_modes=("on", "off", "aqi_off"),
-                inverted_lux=True,
+                button_lock=True,
             )
-        if "icon" in model:
+        if "450s" in model or "ap-2524c" in model:
+            # The 450S calls its fastest mode Turbo; the code is the same.
+            return DeviceCapabilities(modes=("auto", "night", "rapid", "eco"))
+        if "icon" in model or "ap-1022k" in model:
             return DeviceCapabilities(light_modes=("on", "off", "aqi_off", "half_off"))
+        if grade_only:
+            return DeviceCapabilities(particle_grade_only=True)
     return DeviceCapabilities()

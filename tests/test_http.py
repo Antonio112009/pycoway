@@ -13,7 +13,7 @@ from pycoway.exceptions import (
     ServerMaintenance,
     TokenRejected,
 )
-from pycoway.transport.http import CowayHttpClient
+from pycoway.transport.http import CowayHttpClient, ResultCodeError
 from tests.fakes import FakeResponse
 
 
@@ -46,11 +46,17 @@ class TestResponse:
         with pytest.raises(ServerMaintenance):
             await CowayHttpClient._response(resp)
 
-    async def test_error_key_invalid_refresh(self):
-        resp = _mock_response(json_data={"error": {"message": ErrorMessages.INVALID_REFRESH_TOKEN}})
+    @pytest.mark.parametrize(
+        "message",
+        [ErrorMessages.TOKEN_AUTH_ERROR, ErrorMessages.EXPIRED_TOKEN, ErrorMessages.BAD_TOKEN],
+    )
+    async def test_error_key_token_rejected_with_200(self, message):
+        resp = _mock_response(json_data={"error": {"message": message}})
         # A token problem that recovery can fix; still an AuthError subclass.
-        with pytest.raises(TokenRejected):
+        with pytest.raises(TokenRejected) as info:
             await CowayHttpClient._response(resp)
+        assert isinstance(info.value, AuthError)
+        assert type(info.value) is TokenRejected
 
     async def test_error_key_generic(self):
         resp = _mock_response(json_data={"error": {"message": "some error"}})
@@ -117,6 +123,63 @@ class TestResponse:
         resp.json = AsyncMock(return_value=["not", "a", "dict"])
         with pytest.raises(CowayError, match="unexpected JSON"):
             await CowayHttpClient._response(resp)
+
+
+class TestResultCode:
+    @pytest.mark.parametrize("body", [{"code": "S1000", "data": {"a": 1}}, {"data": {"a": 1}}])
+    async def test_success_code_or_no_code_passes(self, body):
+        assert await CowayHttpClient._response(_mock_response(json_data=body)) == body
+
+    @pytest.mark.parametrize("code", ["F1014", "E5000", "S1001", "", 0])
+    async def test_other_code_raises_with_the_code(self, code):
+        resp = _mock_response(json_data={"code": code, "message": "rejected", "data": None})
+        with pytest.raises(ResultCodeError) as info:
+            await CowayHttpClient._response(resp)
+        assert info.value.code == code
+        assert isinstance(info.value, CowayError)
+        assert not isinstance(info.value, (AuthError, ServerMaintenance))
+        assert f"code {code}" in str(info.value)
+
+    async def test_maintenance_code_raises_server_maintenance(self):
+        resp = _mock_response(json_data={"code": "M1000", "message": "maintenance"})
+        with pytest.raises(ServerMaintenance):
+            await CowayHttpClient._response(resp)
+
+    async def test_code_on_an_http_error_is_an_error_answer(self):
+        body = {"code": "F1016", "message": "Unauthenticated (not Allowed page)"}
+        resp = _mock_response(status=401, json_data=body)
+        assert await CowayHttpClient._response(resp) == {"error": body}
+
+    async def test_message_does_not_echo_the_body(self):
+        resp = _mock_response(json_data={"code": "E5000", "message": "secret detail"})
+        with pytest.raises(ResultCodeError) as info:
+            await CowayHttpClient._response(resp)
+        assert "secret detail" not in str(info.value)
+
+
+class TestHeaders:
+    def _client(self) -> CowayHttpClient:
+        client = CowayHttpClient.__new__(CowayHttpClient)
+        client.access_token = "test-token-123"
+        return client
+
+    def test_auth_header(self):
+        header = self._client()._build_auth_header()
+        assert header["authorization"] == "Bearer test-token-123"
+        assert header["Content-Type"] == "application/json"
+        assert header["Accept"] == "*/*"
+        assert "region" not in header
+        assert not {name.lower() for name in header} & {"trcode", "profile"}
+
+    def test_auth_header_extras(self):
+        assert self._client()._build_auth_header(region="EUR")["region"] == "EUR"
+
+    def test_control_header_has_region(self):
+        assert self._client()._construct_control_header("EUR")["region"] == "EUR"
+        assert self._client()._construct_control_header(None)["region"] == "NUS"
+
+    def test_removed_header_and_request_helpers_are_gone(self):
+        assert not [name for name in dir(CowayHttpClient) if "iot" in name.lower()]
 
 
 class TestControlCommandResponse:
@@ -207,26 +270,13 @@ class TestConnectionErrors:
                 pass
 
     async def test_body_read_failure_is_wrapped(self, fake_session):
-        html_url = "https://iocare2.coway.com/en/p1/product/MODEL"
-        fake_session.add(
-            "get",
-            html_url,
-            FakeResponse(content_type="text/html", read_error=ClientPayloadError("truncated")),
-        )
+        fake_session.add("get", self.URL, FakeResponse(read_error=ClientPayloadError("truncated")))
         client = CowayHttpClient(session=fake_session)
 
-        with pytest.raises(CowayConnectionError, match="ClientPayloadError"):
-            await client._get_purifier_html("nick", "serial", "MODEL", "p1")
+        with pytest.raises(CowayConnectionError, match="ClientPayloadError") as info:
+            await client._get_endpoint(self.URL, {}, None)
 
-    async def test_purifier_html_without_nickname_sends_empty_header(self, fake_session):
-        html_url = "https://iocare2.coway.com/en/p1/product/MODEL"
-        fake_session.add("get", html_url, FakeResponse(content_type="text/html", text="<html/>"))
-        client = CowayHttpClient(session=fake_session)
-
-        assert await client._get_purifier_html(None, "serial", "MODEL", "p1") == "<html/>"
-
-        (call,) = fake_session.requests("get", html_url)
-        assert call["headers"]["dvcnick"] == ""
+        assert isinstance(info.value.__cause__, ClientPayloadError)
 
     async def test_api_errors_are_not_reclassified(self, fake_session):
         fake_session.add("get", self.URL, FakeResponse(json_data={"error": {"message": "nope"}}))
@@ -247,3 +297,11 @@ class TestConnectionErrors:
         assert call["timeout"].total == 7
         assert call["headers"] == {"x": "y"}
         assert call["params"] == {"a": "b"}
+
+
+class TestNetworkGuard:
+    async def test_real_requests_are_refused(self):
+        """The suite's autouse guard is active: nothing leaves the machine."""
+        async with CowayHttpClient() as client:
+            with pytest.raises(AssertionError, match="tried a real"):
+                await client._get_endpoint("http://127.0.0.1:1/x", {}, None)
