@@ -67,13 +67,23 @@ class CowayControlClient(CowayDataClient):
         """Execute an individual purifier control command."""
 
         return await self._with_token_recovery(
-            lambda: self._post_control(device_attr, command, value)
+            lambda: self._post_control(
+                device_attr, {"refreshFlag": False, "attributes": {command: value}}
+            )
         )
 
+    async def _request_status_report(self, device_attr: DeviceAttributes) -> None:
+        """Make the purifier send its status; see ``request_status_report``."""
+
+        response = await self._with_token_recovery(
+            lambda: self._post_control(device_attr, {"refreshFlag": True})
+        )
+        self._validate_control_response(response, "status report")
+
     async def _post_control(
-        self, device_attr: DeviceAttributes, command: str, value: Any
+        self, device_attr: DeviceAttributes, data: dict[str, Any]
     ) -> dict[str, Any] | str:
-        """POST one control command; see ``_control_purifier``."""
+        """POST one request to the control endpoint."""
 
         await self._check_token()
         url = (
@@ -81,12 +91,7 @@ class CowayControlClient(CowayDataClient):
             f"{device_attr.place_id}/devices/"
             f"{device_attr.device_id}/control-status"
         )
-        headers = self._construct_control_header()
-        data = {
-            "attributes": {command: value},
-            "isMultiControl": False,
-            "refreshFlag": False,
-        }
+        headers = self._construct_control_header(device_attr.region)
 
         async with self._request("post", url, headers=headers, data=json.dumps(data)) as resp:
             return await self._control_command_response(resp)
@@ -117,7 +122,7 @@ class CowayControlClient(CowayDataClient):
             f"{device_attr.place_id}/devices/"
             f"{device_attr.device_id}/control-param"
         )
-        headers = self._construct_control_header()
+        headers = self._construct_control_header(device_attr.region)
         data = {
             "attributes": {ParamCode.PREFILTER: cycle},
             "deviceSerial": device_attr.device_id,

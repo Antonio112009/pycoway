@@ -11,7 +11,6 @@ from yarl import URL
 
 from pycoway import CowayClient, PurifierDevice, RateLimited, ServerMaintenance, capabilities_for
 from pycoway.constants import CATEGORY_NAME, DEFAULT_REGION, DEVICE_OFFLINE, Endpoint, ErrorMessages
-from pycoway.devices import parser
 from pycoway.devices.data import CowayDataClient
 from pycoway.devices.models import DeviceAttributes
 from pycoway.exceptions import CowayError
@@ -255,7 +254,7 @@ class TestFullPoll:
         assert purifier.fan_speed == 1
         assert purifier.light_on is True
         assert purifier.light_mode == 2
-        assert purifier.button_lock == 1
+        assert purifier.button_lock is None
         assert purifier.smart_mode_sensitivity == 3
         assert purifier.timer == 120
         assert purifier.timer_remaining == 45
@@ -280,33 +279,6 @@ class TestFullPoll:
         )
         assert purifier.timer == 240
         assert purifier.timer_remaining is None
-
-    async def test_unlisted_status_keys_switched_off(self, fake_session, monkeypatch):
-        monkeypatch.setattr(parser, "READ_UNLISTED_STATUS_KEYS", False)
-        attributes = {
-            "0001": 1,
-            "0002": 1,
-            "0003": 2,
-            "0007": 2,
-            "0008": 45,
-            "000A": 3,
-            "0024": 1,
-            "000E": 3,
-        }
-        purifier = await _poll_one(
-            fake_session, status=status_ok(attributes), timer=ok({"offTimer": "60"})
-        )
-
-        assert purifier.light_on is None
-        assert purifier.light_mode is None
-        assert purifier.button_lock is None
-        assert purifier.smart_mode_sensitivity is None
-        assert purifier.timer_remaining is None
-        assert purifier.is_on is True
-        assert purifier.auto_mode is True
-        assert purifier.fan_speed == 2
-        assert purifier.aq_grade == 3
-        assert purifier.timer == 60
 
     async def test_status_without_data_builds_an_empty_purifier(self, fake_session):
         """Pins current behaviour: a successful but empty status is not a failure."""
@@ -408,6 +380,27 @@ class TestGradeOnlyModel:
     @pytest.mark.parametrize("model", ["AP-1234X", "AP-1512HH", "AIRMEGA-250S", "AP-1720G", None])
     def test_other_models_report_concentrations(self, model):
         assert capabilities_for(_attr(model)).particle_grade_only is False
+
+    @pytest.mark.parametrize(
+        ("model", "modes"),
+        [
+            ("AP-2015E", ("auto", "night")),
+            ("AP-1720G", ("auto", "night", "rapid")),
+            ("AP-1515G", ("auto", "night")),
+            ("AP-1512HHS", ("auto", "eco")),
+            ("AP-1519P", ("auto", "eco")),
+            ("AP-2524C", ("auto", "night", "rapid", "eco")),
+            ("AP-1022K", ("auto", "night")),
+        ],
+    )
+    def test_selectable_modes(self, model, modes):
+        assert capabilities_for(_attr(model)).modes == modes
+
+    def test_icons_is_known_by_its_product_model(self):
+        assert "half_off" in capabilities_for(_attr("AP-1022K")).light_modes
+
+    def test_450s_reports_concentrations(self):
+        assert capabilities_for(_attr("AP-2524C")).particle_grade_only is False
 
     def test_mighty_s_keeps_its_modes(self):
         capabilities = capabilities_for(_attr("AP-1512HHS"))
@@ -889,20 +882,19 @@ class TestCollection:
         refreshed = [str(URL(url).with_query(None)) for _, url, _ in fake_session.calls[before:]]
         assert sorted(refreshed) == sorted(urls.values())
 
-    @pytest.mark.parametrize(("model", "eco", "speed"), [("400S", True, 1), ("250S", False, 9)])
-    async def test_transient_auto_eco(self, fake_session, model, eco, speed):
-        _add_listing(fake_session, [_row()])
-        add_device_routes(fake_session)
+    @pytest.mark.parametrize("model", ["AP-2015E", "AP-1515G", "AP-1720G", "AP-1234X"])
+    async def test_eco_the_purifier_entered_cannot_be_selected(self, fake_session, model):
+        _add_listing(fake_session, [_row(model=model)])
+        add_device_routes(fake_session, status=status_ok({"0001": 1, "0002": 6, "0003": 1}))
         client = _client(fake_session)
         state = (await _poll(client)).purifiers["S1"]
-        state.device_attr.model_code = model
-        state.eco_mode = eco
-        state.fan_speed = speed
+        assert state.eco_mode is True
         client._control_purifier = AsyncMock(return_value={"code": "S1000"})
 
-        await client.devices.for_state(state).set_mode("eco")
+        with pytest.raises(ValueError, match="Unsupported mode"):
+            await client.devices.for_state(state).set_mode("eco")
 
-        client._control_purifier.assert_awaited_once_with(state.device_attr, "0002", "6")
+        client._control_purifier.assert_not_awaited()
 
     async def test_device_without_serial_or_barcode_raises(self, fake_session):
         row = _row()

@@ -181,9 +181,9 @@ class CowayHttpClient:
         headers.update(extra)
         return headers
 
-    def _construct_control_header(self) -> dict[str, str]:
-        """Build header for purifier control commands."""
-        return self._build_auth_header(region=DEFAULT_REGION)
+    def _construct_control_header(self, region: str | None) -> dict[str, str]:
+        """Build header for control commands, sent to the region of the device's place."""
+        return self._build_auth_header(region=region or DEFAULT_REGION)
 
     @staticmethod
     async def _response(resp: ClientResponse) -> dict[str, Any]:

@@ -63,9 +63,12 @@ class PurifierDevice:
         await self._send(CommandCode.FAN_SPEED, str(speed), "fan speed")
 
     async def set_mode(self, mode: Literal["auto", "eco", "night", "rapid"]) -> None:
-        """Allow transient eco on devices reporting auto-eco in their latest state."""
-        observed_eco = self.state and (self.state.eco_mode or self.state.fan_speed == 9)
-        if mode not in self.capabilities.modes and not (mode == "eco" and observed_eco):
+        """Select a mode the model offers.
+
+        Some models report eco while running in auto mode but do not accept
+        it as a command, so it is only listed where it can be selected.
+        """
+        if mode not in self.capabilities.modes:
             raise ValueError(f"Unsupported mode: {mode}")
         codes = {"auto": "1", "night": "2", "rapid": "5", "eco": "6"}
         await self._send(CommandCode.MODE, codes[mode], f"{mode} mode")
@@ -95,7 +98,19 @@ class PurifierDevice:
 
     async def set_button_lock(self, enabled: bool) -> None:
         _check_bool(enabled)
+        if not self.capabilities.button_lock:
+            raise ValueError("Button lock is not supported on this model")
         await self._send(CommandCode.BUTTON_LOCK, "1" if enabled else "0", "button lock")
+
+    async def request_status_report(self) -> None:
+        """Ask the purifier to send its current status to Coway.
+
+        A purifier reports only when a state changes, so ``timer_remaining``
+        stands still in between. Read the device again afterwards. Coway asks
+        to call this at most once a minute while a user is looking at the
+        device, and at most once every ten minutes in the background.
+        """
+        await self._client._request_status_report(self.attributes)
 
     async def set_prefilter_cycle(self, weeks: Literal[2, 3, 4]) -> None:
         """Change the wash interval and invalidate this purifier's filter cache."""

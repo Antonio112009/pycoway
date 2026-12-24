@@ -6,6 +6,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from pycoway.constants import CommandCode, StatusCode
+from pycoway.devices.capabilities import capabilities_for
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, FilterInfo
 
 LOGGER = logging.getLogger(__name__)
@@ -73,12 +74,6 @@ def _online(value: object) -> bool | None:
         return False
     return None
 
-
-# Coway's guide lists power, mode, fan speed and the two grades as the
-# supported status keys and calls every other key internal. Light, button
-# lock, smart-mode sensitivity and the remaining timer have no other source,
-# so they are read from those keys while this is on.
-READ_UNLISTED_STATUS_KEYS = True
 
 _CONCENTRATIONS = {"pm25": "pm_2_5", "pm10": "pm_10", "co2": "co2"}
 
@@ -152,14 +147,13 @@ def build_purifier(
     status = parsed_info["status_info"]
     sensor = parsed_info["sensor_info"]
     filters = parsed_info["filter_info"]
-    unlisted = status if READ_UNLISTED_STATUS_KEYS else {}
 
     def remaining(key: str) -> int | None:
         value: int | None = filters[key].get("filterRemain") if key in filters else None
         return value
 
     mode_value = status.get(CommandCode.MODE)
-    light = unlisted.get(CommandCode.LIGHT)
+    light = status.get(CommandCode.LIGHT)
 
     return CowayPurifier(
         device_attr=device_attr,
@@ -176,9 +170,13 @@ def build_purifier(
         # (LightMode is an IntEnum, so it compares equal to this int).
         light_on=light == 2 if light is not None else None,
         light_mode=light,
-        button_lock=unlisted.get(CommandCode.BUTTON_LOCK),
+        button_lock=(
+            status.get(CommandCode.BUTTON_LOCK)
+            if capabilities_for(device_attr).button_lock
+            else None
+        ),
         timer=parsed_info["timer_info"],
-        timer_remaining=unlisted.get(CommandCode.TIMER),
+        timer_remaining=status.get(CommandCode.TIMER),
         pre_filter_pct=remaining("pre-filter"),
         max2_pct=remaining("max2"),
         odor_filter_pct=remaining("odor-filter"),
@@ -189,7 +187,7 @@ def build_purifier(
         pre_filter_change_frequency=(
             filters["pre-filter"].get("replaceCycle") if "pre-filter" in filters else None
         ),
-        smart_mode_sensitivity=unlisted.get(CommandCode.SMART_SENSITIVITY),
+        smart_mode_sensitivity=status.get(CommandCode.SMART_SENSITIVITY),
         filters=build_filter_info_list(raw_filters) if raw_filters else None,
     )
 

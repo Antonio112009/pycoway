@@ -90,11 +90,39 @@ class TestControlTransport:
         (call,) = fake_session.requests("post", url)
         assert json.loads(call["data"]) == {
             "attributes": {"0001": "1"},
-            "isMultiControl": False,
             "refreshFlag": False,
         }
         assert call["headers"]["authorization"] == "Bearer acc"
         assert call["headers"]["region"] == "NUS"
+
+    async def test_commands_carry_the_region_of_the_place(self, fake_session, sample_device):
+        sample_device.region = "EUR"
+        base = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123"
+        for leaf in ("control-status", "control-param"):
+            fake_session.add("post", f"{base}/{leaf}", FakeResponse(json_data={"code": "S1000"}))
+        device = PurifierDevice(self._client(fake_session), sample_device)
+
+        await device.set_power(True)
+        await device.set_prefilter_cycle(2)
+
+        for leaf in ("control-status", "control-param"):
+            (call,) = fake_session.requests("post", f"{base}/{leaf}")
+            assert call["headers"]["region"] == "EUR"
+
+    async def test_status_report_request(self, fake_session, sample_device):
+        url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-status"
+        fake_session.add("post", url, FakeResponse(json_data={"code": "S1000"}))
+
+        await PurifierDevice(self._client(fake_session), sample_device).request_status_report()
+
+        (call,) = fake_session.requests("post", url)
+        assert json.loads(call["data"]) == {"refreshFlag": True}
+
+    async def test_status_report_refused_while_offline(self, fake_session, sample_device):
+        url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-status"
+        fake_session.add("post", url, FakeResponse(json_data={"code": "F1014"}))
+        with pytest.raises(CowayError, match="F1014"):
+            await PurifierDevice(self._client(fake_session), sample_device).request_status_report()
 
     async def test_connection_failure_raises_coway_connection_error(
         self, fake_session, sample_device

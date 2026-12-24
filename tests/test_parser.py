@@ -3,7 +3,6 @@
 import pytest
 
 from pycoway.constants import LightMode
-from pycoway.devices import parser
 from pycoway.devices.parser import (
     build_filter_dict,
     build_filter_info_list,
@@ -202,32 +201,12 @@ class TestBuildPurifier:
         sample_parsed_info["timer_info"] = 60
         purifier = build_purifier(sample_device, sample_parsed_info)
         assert purifier.timer == 60
-        # The remaining time is a separate, unlisted status key.
+        # The remaining time is a separate status key.
         assert purifier.timer_remaining == 120
 
-    def test_unlisted_status_keys_can_be_switched_off(
-        self, sample_device, sample_parsed_info, monkeypatch
-    ):
-        sample_parsed_info["timer_info"] = 60
-        monkeypatch.setattr(parser, "READ_UNLISTED_STATUS_KEYS", False)
-        purifier = build_purifier(sample_device, sample_parsed_info)
-
-        assert purifier.light_on is None
-        assert purifier.light_mode is None
-        assert purifier.button_lock is None
-        assert purifier.timer_remaining is None
-        assert purifier.smart_mode_sensitivity is None
-        # The documented keys and the other endpoints are unaffected.
-        assert purifier.is_on is True
-        assert purifier.auto_mode is True
-        assert purifier.fan_speed == 2
-        assert purifier.aq_grade == 1
-        assert purifier.timer == 60
-        assert purifier.particulate_matter_2_5 == 15
-        assert purifier.pre_filter_pct == 80
-
-    def test_unlisted_status_keys_are_read_by_default(self):
-        assert parser.READ_UNLISTED_STATUS_KEYS is True
+    def test_button_lock_is_ignored_on_models_without_it(self, sample_device, sample_parsed_info):
+        sample_device.model_code = "AP-2015E"
+        assert build_purifier(sample_device, sample_parsed_info).button_lock is None
 
 
 def _status(**attributes) -> dict:

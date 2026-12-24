@@ -94,6 +94,13 @@ class TestModeCommands:
         await getattr(PurifierDevice(client, sample_device), method)(**kwargs)
         client._control_purifier.assert_awaited_once_with(sample_device, code, value)
 
+    async def test_button_lock_is_refused_on_models_without_it(self, sample_device):
+        client = _mock_control_client({"code": "S1000"})
+        sample_device.model_code = "AP-2015E"
+        with pytest.raises(ValueError, match="Button lock"):
+            await PurifierDevice(client, sample_device).set_button_lock(True)
+        client._control_purifier.assert_not_awaited()
+
     async def test_text_response_raises(self, sample_device):
         client = _mock_control_client("Bad Gateway")
         with pytest.raises(CowayError, match="Bad Gateway"):

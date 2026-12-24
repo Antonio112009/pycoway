@@ -175,7 +175,8 @@ class TestHeaders:
         assert self._client()._build_auth_header(region="EUR")["region"] == "EUR"
 
     def test_control_header_has_region(self):
-        assert self._client()._construct_control_header()["region"] == "NUS"
+        assert self._client()._construct_control_header("EUR")["region"] == "EUR"
+        assert self._client()._construct_control_header(None)["region"] == "NUS"
 
     def test_removed_header_and_request_helpers_are_gone(self):
         assert not [name for name in dir(CowayHttpClient) if "iot" in name.lower()]

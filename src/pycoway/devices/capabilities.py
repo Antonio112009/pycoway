@@ -17,6 +17,8 @@ class DeviceCapabilities:
     # The particulate sensor reports relative values. Coway asks integrations
     # to show the grade the purifier calculates and never the raw number.
     particle_grade_only: bool = False
+    # Key "0024". Coway asks integrations not to use it on the 400S.
+    button_lock: bool = False
 
 
 # Product models whose particulate sensor reports relative values: Airmega
@@ -31,14 +33,18 @@ def capabilities_for(device: DeviceAttributes) -> DeviceCapabilities:
             continue
         model = name.casefold()
         grade_only = any(code in model for code in GRADE_ONLY_MODELS)
-        if "1512" in model:
+        if any(code in model for code in ("1512", "ap-1519p")):
             return DeviceCapabilities(modes=("auto", "eco"), particle_grade_only=grade_only)
         if "250" in model or "ap-1720g" in model:
             return DeviceCapabilities(
                 modes=("auto", "night", "rapid"),
                 light_modes=("on", "off", "aqi_off"),
+                button_lock=True,
             )
-        if "icon" in model:
+        if "450s" in model or "ap-2524c" in model:
+            # The 450S calls its fastest mode Turbo; the code is the same.
+            return DeviceCapabilities(modes=("auto", "night", "rapid", "eco"))
+        if "icon" in model or "ap-1022k" in model:
             return DeviceCapabilities(light_modes=("on", "off", "aqi_off", "half_off"))
         if grade_only:
             return DeviceCapabilities(particle_grade_only=True)

@@ -136,6 +136,8 @@ Use `pycoway<5` for as long as you depend on the password login.
 | `DeviceAttributes.product_name`, `prod_name_full` and the IoT discovery fields | Removed. `model_code` holds the product model, for example `AP-2015E`, and `code` the model code |
 | `SensorCode`, `SensorKey` | Removed |
 | `device.control_status()` | Returns the data of the status endpoint |
+| `device.set_mode("eco")` while the purifier reports eco | Only on models that list `eco` in `capabilities.modes` |
+| `device.set_button_lock()` on any model | `ValueError` unless `capabilities.button_lock` |
 
 `CowayClient.from_token_provider(...)` and `on_token_rejected` work as before.
 `client.login()` still exists: it loads the token, the country code and the
@@ -192,10 +194,10 @@ Each `CowayPurifier` includes:
 | `fan_speed` | `int \| None` | Fan speed level |
 | `light_on` | `bool \| None` | Light state |
 | `light_mode` | `int \| None` | Device-specific light mode |
-| `button_lock` | `int \| None` | Button lock state |
+| `button_lock` | `int \| None` | Button lock state. Airmega 250S only |
 | `smart_mode_sensitivity` | `int \| None` | Smart mode sensitivity level |
 | `timer` | `int \| None` | Configured off timer |
-| `timer_remaining` | `int \| None` | Remaining timer (minutes) |
+| `timer_remaining` | `int \| None` | Minutes left at the purifier's last report |
 
 ### Air Quality
 
@@ -246,7 +248,7 @@ third-party integrations:
 |---|---|
 | `/com/places`, `/com/places/{placeId}/devices` | Places, their region and the purifiers in them |
 | `/com/devices/{serial}/connection` | Whether the purifier is online |
-| `/com/devices/{serial}/status` | Power, mode, fan speed and the air quality grade |
+| `/com/devices/{serial}/status` | Power, mode, fan speed, light, sensitivity, time remaining and the air quality grade |
 | `/air/devices/{serial}/iaq-info` | Sensor concentrations, on models that report them |
 | `/air/devices/{serial}/timer` | The off timer |
 | `/com/places/{placeId}/devices/{serial}/supplies` | Filter life, replacement dates and cycles |
@@ -264,11 +266,15 @@ relative values, not µg/m³. Coway asks integrations not to show them, so
 
 **Polling.** Coway asks for at most one poll per purifier per minute.
 
-**Unlisted status keys.** Coway's guide names power, mode, fan speed and the
-grades as the supported status keys. Light, button lock, smart-mode
-sensitivity and the remaining timer come from other keys of the same
-response. Set `pycoway.devices.parser.READ_UNLISTED_STATUS_KEYS = False` to
-leave them out.
+**Time remaining on the timer.** A purifier sends its status to Coway only when
+a state changes, so `timer_remaining` stands still in between. Call
+`await device.request_status_report()` to make the purifier report, then read it
+again. Coway asks to do this at most once a minute while a user is looking at
+the device, and at most once every ten minutes in the background.
+
+**Eco.** Some models, such as the 400S and 300S, enter eco on their own in auto
+mode. `eco_mode` is `True` then, but the mode can only be selected on models
+that list it in `device.capabilities.modes`.
 
 ## Exceptions
 
