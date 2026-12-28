@@ -16,6 +16,8 @@ venv/
 # Local credentials for scripts/live_test.py — never commit
 .env
 .coway_env
+# Device flow tokens and raw probe answers — never commit
+.coway_device_flow*.json
 
 # IDE
 .idea/

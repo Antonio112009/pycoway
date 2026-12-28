@@ -21,6 +21,8 @@ from pycoway.transport.http import dict_rows, response_data
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
+    from pycoway.account.auth import TokenProvider, TokenRejectedCallback
+
 LOGGER = logging.getLogger(__name__)
 
 NOTICES_CHECK_INTERVAL = 3600  # seconds — re-check notice list at most once per hour
@@ -31,20 +33,19 @@ class CowayMaintenanceClient(CowayAuthClient):
 
     def __init__(
         self,
-        username: str,
-        password: str,
+        token_provider: TokenProvider,
+        *,
         session: ClientSession | None = None,
         timeout: int = TIMEOUT,
-        skip_password_change: bool = False,
         timezone: str | None = None,
+        on_token_rejected: TokenRejectedCallback | None = None,
     ) -> None:
         super().__init__(
-            username=username,
-            password=password,
+            token_provider,
             session=session,
             timeout=timeout,
-            skip_password_change=skip_password_change,
             timezone=timezone,
+            on_token_rejected=on_token_rejected,
         )
         self.server_maintenance: dict[str, Any] | None = None
         self._notices_checked_at: datetime | None = None

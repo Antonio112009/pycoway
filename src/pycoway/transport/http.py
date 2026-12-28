@@ -1,7 +1,6 @@
 """HTTP base client for Coway IoCare API."""
 
 import asyncio
-import json
 import logging
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -9,11 +8,10 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, ContentTypeError
 
 from pycoway.constants import (
+    DEFAULT_REGION,
     TIMEOUT,
-    Endpoint,
     ErrorMessages,
     Header,
-    Parameter,
     get_timezone,
 )
 from pycoway.exceptions import (
@@ -29,7 +27,17 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-_TOKEN_REJECTED = frozenset({ErrorMessages.BAD_TOKEN, ErrorMessages.EXPIRED_TOKEN})
+_TOKEN_REJECTED = frozenset(
+    {ErrorMessages.BAD_TOKEN, ErrorMessages.EXPIRED_TOKEN, ErrorMessages.TOKEN_AUTH_ERROR}
+)
+
+
+class ResultCodeError(CowayError):
+    """A 200 answer whose ``code`` is not the success code."""
+
+    def __init__(self, code: object) -> None:
+        super().__init__(f"Coway rejected the request (code {code})")
+        self.code = code
 
 
 def response_data(response: dict[str, Any]) -> dict[str, Any]:
@@ -143,23 +151,11 @@ class CowayHttpClient:
                 exc.token = _sent_token(kwargs.get("headers"))
             raise
         except (ClientError, TimeoutError) as exc:
-            # HTTP exceptions may include the full password form URL.
+            # Keep URLs and their query strings out of the message.
             detail = type(exc).__name__
             raise CowayConnectionError(
                 f"Connection error during {method.upper()} request: {detail}"
             ) from exc
-
-    async def _post_endpoint(self, data: dict[str, str]) -> dict[str, Any]:
-        """POST to the token endpoint."""
-
-        url = f"{Endpoint.BASE_URI}{Endpoint.GET_TOKEN}"
-        headers = {
-            "content-type": Header.CONTENT_JSON,
-            "user-agent": Header.USER_AGENT,
-            "accept-language": Header.COWAY_LANGUAGE,
-        }
-        async with self._request("post", url, headers=headers, data=json.dumps(data)) as resp:
-            return await self._response(resp)
 
     async def _get_endpoint(
         self,
@@ -185,58 +181,9 @@ class CowayHttpClient:
         headers.update(extra)
         return headers
 
-    def _construct_control_header(self) -> dict[str, str]:
-        """Build header for purifier control commands."""
-        return self._build_auth_header(region="NUS")
-
-    def _construct_iot_header(self, trcode: str = "") -> dict[str, str]:
-        """Build header for the IoT JSON API calls."""
-        headers = self._build_auth_header(profile="prod")
-        if trcode:
-            headers["trcode"] = trcode
-        return headers
-
-    async def _get_iot_endpoint(
-        self,
-        endpoint: str,
-        params: dict[str, Any] | None = None,
-        trcode: str = "",
-    ) -> dict[str, Any]:
-        """GET an IoT JSON API endpoint."""
-
-        headers = self._construct_iot_header(trcode)
-        async with self._request("get", endpoint, headers=headers, params=params) as resp:
-            return await self._response(resp)
-
-    async def _get_purifier_html(
-        self, nick_name: str | None, serial: str, model_code: str, place_id: str
-    ) -> str:
-        """Fetch the HTML page shown in the iOS app for an individual purifier."""
-
-        url = f"{Endpoint.PURIFIER_HTML_BASE}/{place_id}/product/{model_code}"
-        headers = {
-            "theme": Header.THEME,
-            "callingpage": Header.CALLING_PAGE,
-            "accept": Header.ACCEPT,
-            "dvcnick": nick_name or "",
-            "timezoneid": self._timezone_id(),
-            "appversion": Parameter.APP_VERSION,
-            "accesstoken": self.access_token or "",
-            "accept-language": Header.COWAY_LANGUAGE,
-            "region": "NUS",
-            "user-agent": Header.USER_AGENT,
-            "srcpath": Header.SOURCE_PATH,
-            "deviceserial": serial,
-        }
-        params = {
-            "bottomSlide": "false",
-            "tab": "0",
-            "temperatureUnit": "F",
-            "weightUnit": "oz",
-            "gravityUnit": "lb",
-        }
-        async with self._request("get", url, headers=headers, params=params) as resp:
-            return await resp.text()
+    def _construct_control_header(self, region: str | None) -> dict[str, str]:
+        """Build header for control commands, sent to the region of the device's place."""
+        return self._build_auth_header(region=region or DEFAULT_REGION)
 
     @staticmethod
     async def _response(resp: ClientResponse) -> dict[str, Any]:
@@ -270,18 +217,14 @@ class CowayHttpClient:
         if "error" in response:
             error = response["error"]
             message = error.get("message") if isinstance(error, dict) else error
-            if message == ErrorMessages.INVALID_REFRESH_TOKEN:
-                # A token problem, not bad credentials: TokenRejected lets the
-                # caller log in again, and a failing login still raises AuthError.
-                raise TokenRejected(
-                    f"Coway Auth error: Coway IoCare authentication failed: {message}"
-                )
+            if message in _TOKEN_REJECTED:
+                raise TokenRejected(f"Coway rejected the access token: {message}")
             raise CowayError(f"Coway error message: {message}")
         code = response.get("code")
         if code == "M1000":
             raise ServerMaintenance("Coway servers are undergoing maintenance")
         if code is not None and code != "S1000":
-            raise CowayError(f"Coway rejected the request (code {code})")
+            raise ResultCodeError(code)
         return response
 
     @staticmethod
@@ -300,6 +243,12 @@ class CowayHttpClient:
 
         if not isinstance(response, dict):
             return await resp.text()
+
+        # A refused token can also come back with a 200 status.
+        error = response.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        if isinstance(message, str) and message in _TOKEN_REJECTED:
+            raise TokenRejected(f"Coway rejected the access token: {message}")
 
         if isinstance(response.get("data"), dict) and "maintainInfos" in response["data"]:
             raise ServerMaintenance("Coway Servers are undergoing maintenance.")
