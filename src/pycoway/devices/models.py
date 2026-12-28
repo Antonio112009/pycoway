@@ -50,6 +50,8 @@ class CowayPurifier:
 
     device_attr: DeviceAttributes
     network_status: bool | None
+    # Main board firmware. The format differs by model: treat it as opaque.
+    mcu_version: str | None
     is_on: bool | None
     auto_mode: bool | None
     eco_mode: bool | None
@@ -68,6 +70,8 @@ class CowayPurifier:
     particulate_matter_2_5: int | None
     particulate_matter_10: int | None
     carbon_dioxide: int | None
+    # Raw reading of the light sensor, 0 to 1023. Not lux.
+    light_sensor: int | None
     pre_filter_change_frequency: int | None
     smart_mode_sensitivity: int | None
     filters: list[FilterInfo] | None

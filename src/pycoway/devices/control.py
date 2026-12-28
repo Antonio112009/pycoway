@@ -123,12 +123,7 @@ class CowayControlClient(CowayDataClient):
             f"{device_attr.device_id}/control-param"
         )
         headers = self._construct_control_header(device_attr.region)
-        data = {
-            "attributes": {ParamCode.PREFILTER: cycle},
-            "deviceSerial": device_attr.device_id,
-            "placeId": str(device_attr.place_id),
-            "refreshFlag": False,
-        }
+        data = {"refreshFlag": False, "attributes": {ParamCode.PREFILTER: cycle}}
 
         async with self._request("post", url, headers=headers, data=json.dumps(data)) as resp:
             return await self._control_command_response(resp)

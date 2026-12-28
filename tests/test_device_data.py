@@ -11,6 +11,7 @@ from yarl import URL
 
 from pycoway import CowayClient, PurifierDevice, RateLimited, ServerMaintenance, capabilities_for
 from pycoway.constants import CATEGORY_NAME, DEFAULT_REGION, DEVICE_OFFLINE, Endpoint, ErrorMessages
+from pycoway.devices import data as data_module
 from pycoway.devices.data import CowayDataClient
 from pycoway.devices.models import DeviceAttributes
 from pycoway.exceptions import CowayError
@@ -24,6 +25,7 @@ from tests.fakes import (
     add_account_routes,
     add_device_routes,
     device_urls,
+    firmware_ok,
     ok,
     result_code,
     status_ok,
@@ -46,7 +48,7 @@ IAQ = {
         {"pmType": "co2", "iaqValue": 450, "iaqGrade": 1, "iaqGradeKeyword": "GA0001"},
     ],
 }
-DEVICE_READS = ("connection", "status", "iaq", "timer", "supplies")
+DEVICE_READS = ("connection", "status", "iaq", "timer", "supplies", "sensor", "firmware")
 
 
 def _row(serial: str = "S1", model: str = "AP-1234X", place_id: Any = "p1", **extra: Any) -> dict:
@@ -90,7 +92,9 @@ def _attr(model: str | None = "AP-1234X", region: str | None = None) -> DeviceAt
 
 def _sent(session: FakeSession, serial: str) -> list[str]:
     """The URL (without query) of every request that named a device."""
-    return [str(URL(url).with_query(None)) for _, url, _ in session.calls if f"/{serial}/" in url]
+    return [
+        str(URL(url).with_query(None)) for _, url, _ in session.calls if f"/{serial}/" in f"{url}/"
+    ]
 
 
 async def _poll(client: CowayClient):
@@ -209,7 +213,7 @@ class TestFullPoll:
         assert {method for method, _, _ in fake_session.calls} == {"get"}
         for _, url, kwargs in fake_session.calls:
             assert URL(url).scheme == "https"
-            assert URL(url).path.startswith("/api/v1/")
+            assert URL(url).path.startswith(("/api/v1/", "/api/v2/com/fota/places/"))
             names = {name.lower() for name in kwargs["headers"]}
             assert not names & {"trcode", "profile"}
             assert kwargs["headers"]["authorization"] == "Bearer acc"
@@ -262,6 +266,8 @@ class TestFullPoll:
         assert purifier.particulate_matter_10 == 20
         assert purifier.carbon_dioxide == 450
         assert purifier.aq_grade == 2
+        assert purifier.light_sensor == 318
+        assert purifier.mcu_version == "V1.0.0.1"
         assert purifier.max2_pct == 61
         assert [f.name for f in purifier.filters] == ["Max2 Filter"]
 
@@ -582,11 +588,85 @@ class TestOptionalReads:
             iaq=result_code("E5000"),
             timer=result_code("E5000"),
             supplies=result_code("E5000"),
+            sensor=result_code("E5000"),
+            firmware=result_code("E5000"),
         )
         assert purifier.network_status is None
+        assert purifier.light_sensor is None
+        assert purifier.mcu_version is None
         assert purifier.is_on is True
         assert purifier.auto_mode is True
         assert purifier.fan_speed == 2
+
+
+class TestLightSensor:
+    @pytest.mark.parametrize("model", ["AP-1515G", "AP-1512HHS"])
+    async def test_models_without_the_sensor_are_not_asked(self, fake_session, model):
+        purifier = await _poll_one(fake_session, model)
+        assert purifier.light_sensor is None
+        assert device_urls("S1")["sensor"] not in _sent(fake_session, "S1")
+
+    @pytest.mark.parametrize("model", ["AP-2015E", "AP-1720G", "AP-2524C", "AP-1022K"])
+    async def test_models_with_the_sensor(self, fake_session, model):
+        assert (await _poll_one(fake_session, model)).light_sensor == 318
+
+    @pytest.mark.parametrize(
+        "data", [None, {"sensorInfo": None}, {"sensorInfo": {"attributes": {"0002": 12}}}]
+    )
+    async def test_missing_reading(self, fake_session, data):
+        assert (await _poll_one(fake_session, sensor=ok(data))).light_sensor is None
+
+    def test_only_the_250s_is_inverted(self):
+        assert capabilities_for(_attr("AP-1720G")).inverted_light_sensor is True
+        assert capabilities_for(_attr("AP-2015E")).inverted_light_sensor is False
+
+
+class TestFirmware:
+    async def _polls(self, session: FakeSession, monkeypatch, *steps: float, **routes: Any):
+        """Poll once per step, moving the clock forward by it first."""
+        _add_listing(session, [_row()])
+        urls = add_device_routes(session, **routes)
+        client = _client(session)
+        clock = [1000.0]
+        monkeypatch.setattr(data_module, "monotonic", lambda: clock[0])
+        versions = []
+        for step in steps:
+            clock[0] += step
+            versions.append((await _poll(client)).purifiers["S1"].mcu_version)
+        return versions, len(session.requests("get", urls["firmware"]))
+
+    async def test_version_is_read_every_six_hours(self, fake_session, monkeypatch):
+        answers = (firmware_ok("V1"), firmware_ok("V2"))
+        versions, requests = await self._polls(
+            fake_session, monkeypatch, 0, 60, 6 * 3600, firmware=answers
+        )
+        assert versions == ["V1", "V1", "V2"]
+        assert requests == 2
+
+    async def test_failure_is_retried_after_ten_minutes(self, fake_session, monkeypatch):
+        answers = (result_code("E5000"), firmware_ok("V1"))
+        versions, requests = await self._polls(
+            fake_session, monkeypatch, 0, 60, 600, firmware=answers
+        )
+        assert versions == [None, None, "V1"]
+        assert requests == 2
+
+    async def test_failure_keeps_the_last_version(self, fake_session, monkeypatch):
+        answers = (firmware_ok("V1"), result_code("E5000"))
+        versions, _ = await self._polls(fake_session, monkeypatch, 0, 6 * 3600, firmware=answers)
+        assert versions == ["V1", "V1"]
+
+    async def test_offline_device_keeps_the_last_version(self, fake_session, monkeypatch):
+        connection = (ok({"isConnection": True}), ok({"isConnection": False}))
+        versions, requests = await self._polls(
+            fake_session, monkeypatch, 0, 60, connection=connection
+        )
+        assert versions == ["V1.0.0.1", "V1.0.0.1"]
+        assert requests == 1
+
+    @pytest.mark.parametrize("answer", [firmware_ok(None), ok({"versions": None}), ok(None)])
+    async def test_unknown_version(self, fake_session, answer):
+        assert (await _poll_one(fake_session, firmware=answer)).mcu_version is None
 
 
 class TestStatusIsRequired:
@@ -705,6 +785,8 @@ class TestTokenRejection:
         "iaq": ok(IAQ),
         "timer": ok({"offTimer": "0"}),
         "supplies": ok({"suppliesList": [MAX2]}),
+        "sensor": ok({"sensorInfo": {"attributes": {"0007": 318}}}),
+        "firmware": firmware_ok("V1.0.0.1"),
     }
 
     @pytest.mark.parametrize("read", DEVICE_READS)
@@ -771,7 +853,7 @@ class TestRegion:
             assert request["headers"]["region"] == region, name
         (iaq,) = fake_session.requests("get", urls["iaq"])
         assert iaq["params"] == {"region": region}
-        for name in ("connection", "status", "timer"):
+        for name in ("connection", "status", "timer", "sensor", "firmware"):
             (request,) = fake_session.requests("get", urls[name])
             assert request["params"] is None, name
         (supplies,) = fake_session.requests("get", urls["supplies"])
@@ -879,8 +961,9 @@ class TestCollection:
         before = len(fake_session.calls)
         assert (await device.refresh()).device_attr.device_id == "S2"
         # A single-device refresh reads that device only: no listing, no S1.
+        # The firmware version is still cached from the poll.
         refreshed = [str(URL(url).with_query(None)) for _, url, _ in fake_session.calls[before:]]
-        assert sorted(refreshed) == sorted(urls.values())
+        assert sorted(refreshed) == sorted(u for name, u in urls.items() if name != "firmware")
 
     @pytest.mark.parametrize("model", ["AP-2015E", "AP-1515G", "AP-1720G", "AP-1234X"])
     async def test_eco_the_purifier_entered_cannot_be_selected(self, fake_session, model):
@@ -967,6 +1050,7 @@ class TestConstants:
             "PLACES": "/com/places",
             "DEVICES": "/com/devices",
             "AIR_DEVICES": "/air/devices",
+            "FIRMWARE": f"https://{DOCUMENTED_HOST}/api/v2/com/fota/places",
         }
 
     def test_grade_keys(self):

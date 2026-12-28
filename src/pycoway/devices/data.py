@@ -21,6 +21,8 @@ from pycoway.devices.parser import (
     build_filter_dict,
     build_purifier,
     extract_parsed_info,
+    parse_light_sensor,
+    parse_mcu_version,
 )
 from pycoway.exceptions import (
     AuthError,
@@ -42,6 +44,8 @@ LOGGER = logging.getLogger(__name__)
 
 ACCOUNT_ERRORS = (AuthError, RateLimited, ServerMaintenance)
 FILTER_CACHE_SECONDS = 600
+FIRMWARE_CACHE_SECONDS = 6 * 3600
+FIRMWARE_RETRY_SECONDS = 600
 
 
 def _unwrap_results[T](results: Sequence[T | BaseException], labels: Sequence[str]) -> list[T]:
@@ -93,6 +97,8 @@ class CowayDataClient(CowayMaintenanceClient):
             on_token_rejected=on_token_rejected,
         )
         self._filters: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+        # Monotonic time of the next read, and the last known version.
+        self._firmware: dict[tuple[str, str], tuple[float, str | None]] = {}
 
     async def _fetch_place_devices(
         self, place: dict[str, Any], headers: dict[str, str], params: dict[str, str]
@@ -216,6 +222,19 @@ class CowayDataClient(CowayMaintenanceClient):
             self._filters[key] = (monotonic(), rows)
         return rows
 
+    async def _firmware_snapshot(self, attr: DeviceAttributes) -> str | None:
+        """Return the main board version, which only changes with an update."""
+        key = (str(attr.place_id or ""), str(attr.device_id))
+        due, version = self._firmware.get(key, (0.0, None))
+        if key in self._firmware and monotonic() < due:
+            return version
+        data = await self._optional(self._get_firmware(attr), None)
+        found = parse_mcu_version(data) if data else None
+        delay = FIRMWARE_CACHE_SECONDS if found else FIRMWARE_RETRY_SECONDS
+        version = found or version
+        self._firmware[key] = (monotonic() + delay, version)
+        return version
+
     async def _build_purifier_from_device(self, attr: DeviceAttributes) -> CowayPurifier:
         """Read one device from the documented endpoints and build it."""
         nick = attr.name
@@ -231,10 +250,12 @@ class CowayDataClient(CowayMaintenanceClient):
             cached = self._filters.get((place_id, serial))
             filter_info = cached[1] if cached else []
             parsed_info = extract_parsed_info({}, {}, False)
+            parsed_info["mcu_version"] = self._firmware.get((place_id, serial), (0.0, None))[1]
         else:
             # Models that only report a grade carry it in the status, so
             # their air quality endpoint is not read at all.
-            grade_only = capabilities_for(attr).particle_grade_only
+            capabilities = capabilities_for(attr)
+            grade_only = capabilities.particle_grade_only
             # Drain all requests before token recovery so no stale work
             # remains in flight when the next attempt starts.
             results = await asyncio.gather(
@@ -242,6 +263,10 @@ class CowayDataClient(CowayMaintenanceClient):
                 _nothing() if grade_only else self._optional(self._get_air_quality(attr), {}),
                 self._optional(self._filter_snapshot(place_id, serial, nick or serial), []),
                 self._optional(self._get_timer(attr), {}),
+                self._optional(self._get_sensor(attr), {})
+                if capabilities.light_sensor
+                else _nothing(),
+                self._firmware_snapshot(attr),
                 return_exceptions=True,
             )
             for result in results:
@@ -250,11 +275,13 @@ class CowayDataClient(CowayMaintenanceClient):
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
-            status_data, air_data, filter_info, timer_data = results
+            status_data, air_data, filter_info, timer_data, light_data, mcu_version = results
             if air_data is None:
                 # The air quality endpoint reported the device offline.
                 connected, air_data = False, {}
             parsed_info = extract_parsed_info(status_data, air_data, connected, timer_data)
+            parsed_info["light_sensor"] = parse_light_sensor(light_data)
+            parsed_info["mcu_version"] = mcu_version
 
         parsed_info["filter_info"] = build_filter_dict(filter_info)
         return build_purifier(replace(attr), parsed_info, raw_filters=filter_info)
@@ -306,9 +333,15 @@ class CowayDataClient(CowayMaintenanceClient):
         self, attr: DeviceAttributes, base: str, leaf: str, **params: str
     ) -> dict[str, Any]:
         """GET one documented device endpoint and return its ``data``."""
+        url = f"{Endpoint.BASE_URI}{base}/{attr.device_id}/{leaf}"
+        return await self._get_device_url(attr, url, leaf, **params)
+
+    async def _get_device_url(
+        self, attr: DeviceAttributes, url: str, leaf: str, **params: str
+    ) -> dict[str, Any]:
+        """GET a device URL in the region of the device's place."""
 
         await self._check_token()
-        url = f"{Endpoint.BASE_URI}{base}/{attr.device_id}/{leaf}"
         headers = self._build_auth_header(region=attr.region or DEFAULT_REGION)
         response = await self._get_endpoint(url, headers, params or None)
         if "error" in response:
@@ -339,6 +372,15 @@ class CowayDataClient(CowayMaintenanceClient):
     async def _get_timer(self, attr: DeviceAttributes) -> dict[str, Any]:
         """Fetch the off timer."""
         return await self._get_device(attr, Endpoint.AIR_DEVICES, "timer")
+
+    async def _get_sensor(self, attr: DeviceAttributes) -> dict[str, Any]:
+        """Fetch the raw sensor readings, of which only the light is documented."""
+        return await self._get_device(attr, Endpoint.DEVICES, "sensor")
+
+    async def _get_firmware(self, attr: DeviceAttributes) -> dict[str, Any]:
+        """Fetch the installed firmware versions."""
+        url = f"{Endpoint.FIRMWARE}/{attr.place_id}/devices/{attr.device_id}"
+        return await self._get_device_url(attr, url, "firmware")
 
 
 async def _nothing() -> dict[str, Any]:

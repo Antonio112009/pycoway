@@ -202,6 +202,19 @@ def status_ok(attributes: dict[str, Any] | None = None) -> FakeResponse:
     return ok({"statusInfo": {"requestId": "000000000004E-01", "attributes": attrs}})
 
 
+def firmware_ok(version: str | None) -> FakeResponse:
+    """A firmware answer; the Wi-Fi module comes first to catch a wrong pick."""
+    return ok(
+        {
+            "versions": [
+                {"category": "FIRMWARE", "type": "WIFI", "currentVersion": "100132"},
+                {"category": "FIRMWARE", "type": "MCU", "currentVersion": version},
+            ],
+            "hasUpdate": False,
+        }
+    )
+
+
 def device_urls(serial: str, place_id: str = "p1") -> dict[str, str]:
     """The URL of every read one device's poll can send, by short name."""
     base = Endpoint.BASE_URI
@@ -211,6 +224,8 @@ def device_urls(serial: str, place_id: str = "p1") -> dict[str, str]:
         "iaq": f"{base}{Endpoint.AIR_DEVICES}/{serial}/iaq-info",
         "timer": f"{base}{Endpoint.AIR_DEVICES}/{serial}/timer",
         "supplies": f"{PLACES_URL}/{place_id}/devices/{serial}/supplies",
+        "sensor": f"{base}{Endpoint.DEVICES}/{serial}/sensor",
+        "firmware": f"{Endpoint.FIRMWARE}/{place_id}/devices/{serial}",
     }
 
 
@@ -229,6 +244,8 @@ def add_device_routes(
         "iaq": ok({"pmType": "pm25", "iaqValue": 7, "iaqGrade": 1, "iaqList": []}),
         "timer": ok({"offTimer": "0"}),
         "supplies": ok({"suppliesList": []}),
+        "sensor": ok({"sensorInfo": {"attributes": {"0007": 318}}}),
+        "firmware": firmware_ok("V1.0.0.1"),
     }
     unknown = set(overrides) - set(outcomes)
     if unknown:

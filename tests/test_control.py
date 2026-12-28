@@ -134,6 +134,16 @@ class TestControlTransport:
         with pytest.raises(CowayConnectionError):
             await PurifierDevice(client, sample_device).set_power(False)
 
+    async def test_prefilter_cycle_is_refused_on_the_450s(self, fake_session, sample_device):
+        sample_device.model = None
+        sample_device.model_code = "AP-2524C"
+        client = self._client(fake_session)
+
+        with pytest.raises(ValueError, match="pre-filter wash interval"):
+            await PurifierDevice(client, sample_device).set_prefilter_cycle(2)
+
+        assert fake_session.calls == []
+
     async def test_prefilter_command_posts_cycle(self, fake_session, sample_device):
         url = f"{Endpoint.BASE_URI}{Endpoint.PLACES}/place-001/devices/ABC123/control-param"
         fake_session.add("post", url, FakeResponse(json_data={"header": {}}))
@@ -142,4 +152,7 @@ class TestControlTransport:
         await PurifierDevice(client, sample_device).set_prefilter_cycle(3)
 
         (call,) = fake_session.requests("post", url)
-        assert json.loads(call["data"])["attributes"] == {"0001": "168"}
+        assert json.loads(call["data"]) == {
+            "attributes": {"0001": "168"},
+            "refreshFlag": False,
+        }

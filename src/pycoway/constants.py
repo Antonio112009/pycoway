@@ -56,8 +56,10 @@ class Endpoint(StrEnum):
     NOTICES = "/com/notices"
     USER_INFO = "/com/my-info"
     PLACES = "/com/places"
-    DEVICES = "/com/devices"  # /{serial}/status or /{serial}/connection
+    DEVICES = "/com/devices"  # /{serial}/status, /{serial}/connection or /{serial}/sensor
     AIR_DEVICES = "/air/devices"  # /{serial}/iaq-info or /{serial}/timer
+    # The one documented endpoint under v2: /{place_id}/devices/{serial}
+    FIRMWARE = "https://iocare.iotsvc.coway.com/api/v2/com/fota/places"
 
 
 class Parameter(StrEnum):
@@ -135,6 +137,10 @@ class StatusCode(StrEnum):
 
     PM10_GRADE = "000E"
     PM25_GRADE = "002F"
+
+
+# Light reading of the sensor endpoint, where "0007" is not the light switch.
+LIGHT_SENSOR = "0007"
 
 
 # Region sent to the account endpoints. Device requests use the region of

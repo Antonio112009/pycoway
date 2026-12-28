@@ -5,7 +5,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from pycoway.constants import CommandCode, StatusCode
+from pycoway.constants import LIGHT_SENSOR, CommandCode, StatusCode
 from pycoway.devices.capabilities import capabilities_for
 from pycoway.devices.models import CowayPurifier, DeviceAttributes, FilterInfo
 
@@ -84,6 +84,22 @@ def _grade(value: object) -> int | None:
     return grade if grade else None
 
 
+def parse_light_sensor(data: dict[str, Any]) -> int | None:
+    """Return the raw light reading from the ``data`` of the sensor endpoint."""
+    sensor_info = data.get("sensorInfo")
+    attributes = sensor_info.get("attributes") if isinstance(sensor_info, dict) else None
+    return _safe_int(attributes.get(LIGHT_SENSOR)) if isinstance(attributes, dict) else None
+
+
+def parse_mcu_version(data: dict[str, Any]) -> str | None:
+    """Return the main board version from the ``data`` of the firmware endpoint."""
+    versions = data.get("versions")
+    for entry in versions if isinstance(versions, list) else []:
+        if isinstance(entry, dict) and entry.get("type") == "MCU":
+            return str(entry["currentVersion"]) if entry.get("currentVersion") else None
+    return None
+
+
 def extract_parsed_info(
     status_data: dict[str, Any],
     iaq_data: dict[str, Any],
@@ -158,6 +174,7 @@ def build_purifier(
     return CowayPurifier(
         device_attr=device_attr,
         network_status=parsed_info["connected"],
+        mcu_version=parsed_info.get("mcu_version"),
         is_on=_online(status.get(CommandCode.POWER)),
         auto_mode=mode_value == 1 if mode_value is not None else None,
         eco_mode=mode_value == 6 if mode_value is not None else None,
@@ -184,6 +201,7 @@ def build_purifier(
         particulate_matter_2_5=sensor.get("pm_2_5"),
         particulate_matter_10=sensor.get("pm_10"),
         carbon_dioxide=sensor.get("co2"),
+        light_sensor=parsed_info.get("light_sensor"),
         pre_filter_change_frequency=(
             filters["pre-filter"].get("replaceCycle") if "pre-filter" in filters else None
         ),

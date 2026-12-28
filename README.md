@@ -129,8 +129,9 @@ Use `pycoway<5` for as long as you depend on the password login.
 | `PasswordExpired` | Removed |
 | `AuthError` for wrong credentials | `SessionExpired` (an `AuthError`) when the sign-in has ended |
 | `client.refresh_token`, `client.token_expiration`, `client.check_token` | Removed. `DeviceFlowAuth.tokens` holds the tokens |
-| `purifier.mcu_version`, `purifier.lux_sensor` | Removed. Coway does not serve them to device-flow tokens |
-| `DeviceAttributes.html_model_code`, `DeviceCapabilities.inverted_lux` | Removed |
+| `purifier.lux_sensor` | Renamed to `purifier.light_sensor`. The reading is a raw number from 0 to 1023, not lux |
+| `DeviceCapabilities.inverted_lux` | Renamed to `inverted_light_sensor` |
+| `DeviceAttributes.html_model_code` | Removed |
 | `purifier.volatile_organic_compounds`, `purifier.air_quality_index` | Removed. No documented endpoint returns them |
 | PM2.5 and PM10 on the 400S, 300S, Mighty S and C-Mighty | `None`. Use `aq_grade` |
 | `DeviceAttributes.product_name`, `prod_name_full` and the IoT discovery fields | Removed. `model_code` holds the product model, for example `AP-2015E`, and `code` the model code |
@@ -138,6 +139,7 @@ Use `pycoway<5` for as long as you depend on the password login.
 | `device.control_status()` | Returns the data of the status endpoint |
 | `device.set_mode("eco")` while the purifier reports eco | Only on models that list `eco` in `capabilities.modes` |
 | `device.set_button_lock()` on any model | `ValueError` unless `capabilities.button_lock` |
+| `device.set_prefilter_cycle()` on any model | `ValueError` unless `capabilities.prefilter_cycle`, which the 450S lacks |
 
 `CowayClient.from_token_provider(...)` and `on_token_rejected` work as before.
 `client.login()` still exists: it loads the token, the country code and the
@@ -181,6 +183,7 @@ Each `CowayPurifier` includes:
 |---|---|---|
 | `device_attr` | `DeviceAttributes` | Device ID, model, name, place ID |
 | `network_status` | `bool \| None` | Network connectivity |
+| `mcu_version` | `str \| None` | Main board firmware version, read every six hours |
 
 ### Control State
 
@@ -206,6 +209,7 @@ Each `CowayPurifier` includes:
 | `particulate_matter_2_5` | `int \| None` | PM2.5 (μg/m³). `None` on grade-only models |
 | `particulate_matter_10` | `int \| None` | PM10 (μg/m³). `None` on grade-only models |
 | `carbon_dioxide` | `int \| None` | CO₂ (ppm) |
+| `light_sensor` | `int \| None` | Ambient light, a raw reading from 0 to 1023 without a unit. `None` on the 300S and Mighty S |
 | `aq_grade` | `int \| None` | Air quality grade, 1 (best) to 4 (worst), as the purifier calculates it |
 
 ### Filter Health
@@ -241,7 +245,7 @@ For the complete schema, see [`src/pycoway/devices/models.py`](src/pycoway/devic
 ## Data Sources
 
 `await client.devices.refresh()` reads these endpoints on
-`https://iocare.iotsvc.coway.com/api/v1`, the only host Coway supports for
+`https://iocare.iotsvc.coway.com/api/v1` (the firmware under `/api/v2`), the only host Coway supports for
 third-party integrations:
 
 | Endpoint | Provides |
@@ -251,11 +255,13 @@ third-party integrations:
 | `/com/devices/{serial}/status` | Power, mode, fan speed, light, sensitivity, time remaining and the air quality grade |
 | `/air/devices/{serial}/iaq-info` | Sensor concentrations, on models that report them |
 | `/air/devices/{serial}/timer` | The off timer |
+| `/com/devices/{serial}/sensor` | The ambient light reading, on models that report it |
+| `/com/fota/places/{placeId}/devices/{serial}` | The firmware version |
 | `/com/places/{placeId}/devices/{serial}/supplies` | Filter life, replacement dates and cycles |
 
 The connection is read first. While a purifier is offline nothing else is
 requested for it: `network_status` is `False`, the state fields are `None`
-and the last known filters are kept.
+and the last known filters and firmware version are kept.
 
 **Grade-only models.** On the Airmega 400S (AP-2015E), 300S (AP-1515G),
 Mighty S (AP-1512HHS, AP-1519P) and C-Mighty the particle sensor reports
