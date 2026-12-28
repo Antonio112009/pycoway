@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -10,18 +10,21 @@ import pytest
 from pycoway.client import CowayClient
 from pycoway.constants import Endpoint
 from pycoway.exceptions import CowayError
-from tests.fakes import DEFAULT_PLACE, FakeResponse, FakeSession
-from tests.test_auth_flow import TestPollRacingControlCommand
+from tests.fakes import (
+    DEFAULT_PLACE,
+    FakeResponse,
+    FakeSession,
+    FakeTokenProvider,
+    add_poll_routes,
+)
 
 NOTICES_URL = f"{Endpoint.BASE_URI}{Endpoint.NOTICES}"
 EDT = ZoneInfo("America/New_York")
 
 
 def _client(session: FakeSession) -> CowayClient:
-    client = CowayClient("email@example.com", "password", session=session, timezone="UTC")
+    client = CowayClient(FakeTokenProvider("acc"), session=session, timezone="UTC")
     client.access_token = "acc"
-    client.refresh_token = "ref"
-    client.token_expiration = datetime.now(UTC) + timedelta(hours=1)
     client.places = [DEFAULT_PLACE]
     return client
 
@@ -115,7 +118,7 @@ class TestNoticeParsing:
 
 class TestNoticeIsBestEffort:
     async def test_poll_succeeds_when_notices_fail(self, fake_session, caplog):
-        TestPollRacingControlCommand()._add_poll_routes(fake_session)
+        add_poll_routes(fake_session)
         fake_session.add("get", NOTICES_URL, FakeResponse(json_data={"data": {"content": [{}]}}))
         client = _client(fake_session)
 

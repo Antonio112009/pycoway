@@ -1,40 +1,96 @@
-"""Tests for public client behavior and auth fallbacks."""
+"""Tests for public client construction and behavior."""
 
 import logging
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from yarl import URL
 
-from pycoway.account.auth import CowayAuthClient, _token_lifetime
+from pycoway.account.auth import CowayAuthClient
+from pycoway.account.maintenance import CowayMaintenanceClient
 from pycoway.client import CowayClient
-from pycoway.exceptions import AuthError, CowayError
+from pycoway.devices.control import CowayControlClient
+from pycoway.devices.data import CowayDataClient
+from pycoway.exceptions import CowayError, TokenRejected
+from tests.fakes import FakeSession, FakeTokenProvider
 
-
-class _MockPostContext:
-    async def __aenter__(self):
-        return MagicMock(status=200)
-
-    async def __aexit__(self, *args):
-        return None
-
-
-class _MockSession:
-    def post(self, *args, **kwargs):
-        return _MockPostContext()
+CLIENT_CLASSES = [
+    CowayAuthClient,
+    CowayMaintenanceClient,
+    CowayDataClient,
+    CowayControlClient,
+    CowayClient,
+]
 
 
 class TestCowayClient:
-    async def test_accepts_positional_credentials(self):
-        client = CowayClient("email@example.com", "password")
+    async def test_accepts_positional_provider(self):
+        provider = FakeTokenProvider("acc-1")
+        client = CowayClient(provider)
         try:
-            assert client.username == "email@example.com"
-            assert client.password == "password"
+            assert client.access_token is None  # nothing is asked for until first use
+            assert provider.calls == 0
+            assert (await client._create_endpoint_header())["authorization"] == "Bearer acc-1"
         finally:
             await client.close()
 
+    @pytest.mark.parametrize("cls", CLIENT_CLASSES)
+    @pytest.mark.parametrize("provider", ["acc-1", None, 42, ("email@example.com", "x")])
+    def test_non_callable_provider_is_refused(self, cls, provider):
+        with pytest.raises(TypeError, match="token_provider must be an async callable"):
+            cls(provider)
+
+    def test_from_token_provider_refuses_a_non_callable(self):
+        with pytest.raises(TypeError):
+            CowayClient.from_token_provider("acc-1")  # type: ignore[arg-type]
+
+    def test_credentials_are_no_longer_accepted(self):
+        # Two positional strings were the old username/password call.
+        with pytest.raises(TypeError):
+            CowayClient("email@example.com", "x")  # type: ignore[call-arg, arg-type]
+
+    @pytest.mark.parametrize("cls", CLIENT_CLASSES)
+    async def test_every_layer_takes_the_same_arguments(self, cls):
+        session = FakeSession()
+        provider = FakeTokenProvider()
+        rejected = AsyncMock()
+        client = cls(
+            provider, session=session, timeout=7, timezone="UTC", on_token_rejected=rejected
+        )
+        assert client._ensure_session() is session
+        assert client.timeout.total == 7
+        assert client.timezone == "UTC"
+        assert client._token_provider is provider
+        assert client._on_token_rejected is rejected
+
+    async def test_from_token_provider_passes_everything_through(self):
+        session = FakeSession()
+        provider = FakeTokenProvider("acc-2")
+        rejected = AsyncMock()
+        client = CowayClient.from_token_provider(
+            provider, session=session, timezone="Europe/London", on_token_rejected=rejected
+        )
+        assert type(client) is CowayClient
+        assert client._ensure_session() is session
+        assert client.timezone == "Europe/London"
+
+        # The callback is really the one recovery calls with the refused token.
+        client.access_token = "acc-1"
+        operation = AsyncMock(side_effect=[TokenRejected("expired"), "data"])
+        assert await client._with_token_recovery(operation) == "data"
+        rejected.assert_awaited_once_with("acc-1")
+        assert client.access_token == "acc-2"
+
+    async def test_from_token_provider_without_callback(self):
+        provider = FakeTokenProvider("acc-2")
+        client = CowayClient.from_token_provider(provider)
+        assert client._on_token_rejected is None
+        client.access_token = "acc-1"
+        operation = AsyncMock(side_effect=[TokenRejected("expired"), "data"])
+        assert await client._with_token_recovery(operation) == "data"
+        assert provider.calls == 1
+
     async def test_get_purifiers_logs_in_if_places_are_missing(self):
-        client = CowayClient("email@example.com", "password")
+        client = CowayClient(FakeTokenProvider())
 
         async def _fake_login():
             client.places = [
@@ -55,11 +111,11 @@ class TestCowayClient:
             await client.close()
 
     async def test_context_manager_yields_the_concrete_client(self):
-        async with CowayClient("email@example.com", "password") as client:
+        async with CowayClient(FakeTokenProvider()) as client:
             assert type(client) is CowayClient
 
     async def test_additional_place_failures_are_logged(self, caplog):
-        client = CowayClient("email@example.com", "password")
+        client = CowayClient(FakeTokenProvider())
         client.places = [
             {"placeId": "p1", "placeName": "Home", "deviceCnt": 1},
             {"placeId": "p2", "placeName": "Office", "deviceCnt": 1},
@@ -82,95 +138,3 @@ class TestCowayClient:
 
         assert "place 2 also failed" in caplog.text
         assert "boom-p2" not in caplog.text
-
-
-class TestGetAuthCode:
-    def _client_with_redirect(self, url: str) -> CowayAuthClient:
-        client = CowayAuthClient("email@example.com", "password", session=_MockSession())
-        resp = MagicMock()
-        resp.url = URL(url)
-        client._post_auth = AsyncMock(return_value=resp)
-        return client
-
-    async def test_extracts_code_from_query(self):
-        client = self._client_with_redirect(
-            "https://example.com/redirect?code=auth-code-123&state=xyz"
-        )
-        assert await client._get_auth_code("https://login", {}) == "auth-code-123"
-
-    async def test_code_not_last_param(self):
-        client = self._client_with_redirect(
-            "https://example.com/redirect?state=xyz&code=auth-code-123&session_state=abc"
-        )
-        assert await client._get_auth_code("https://login", {}) == "auth-code-123"
-
-    async def test_password_change_page_is_skipped(self):
-        client = self._client_with_redirect("https://example.com/redirect?code=after-skip")
-        resp = client._post_auth.return_value
-        client._post_auth = AsyncMock(side_effect=["https://skip-form", resp])
-
-        assert await client._get_auth_code("https://login", {}) == "after-skip"
-        assert client._post_auth.await_args_list[1].args[0] == "https://skip-form"
-
-    async def test_password_change_page_twice_raises(self):
-        client = CowayAuthClient("email@example.com", "password", session=_MockSession())
-        client._post_auth = AsyncMock(return_value="https://skip-form")
-        with pytest.raises(CowayError, match="password change page"):
-            await client._get_auth_code("https://login", {})
-
-    async def test_missing_code_raises(self):
-        client = self._client_with_redirect("https://example.com/login?session_code=not-it")
-        with pytest.raises(AuthError):
-            await client._get_auth_code("https://login", {})
-
-
-class TestTokenLifetime:
-    def test_uses_expires_in(self):
-        assert _token_lifetime({"expiresIn": 7200}) == 7200
-
-    def test_accepts_string_value(self):
-        assert _token_lifetime({"expiresIn": "7200"}) == 7200
-
-    def test_snake_case_fallback(self):
-        assert _token_lifetime({"expires_in": 1800}) == 1800
-
-    def test_missing_defaults(self):
-        assert _token_lifetime({}) == 3600
-        assert _token_lifetime({"expiresIn": None}) == 3600
-
-    def test_invalid_defaults(self):
-        assert _token_lifetime({"expiresIn": "soon"}) == 3600
-
-    def test_non_positive_defaults(self):
-        assert _token_lifetime({"expiresIn": 0}) == 3600
-
-
-class TestGetToken:
-    def _client(self, data: dict) -> CowayAuthClient:
-        client = CowayAuthClient("email@example.com", "password", session=_MockSession())
-        client._post_endpoint = AsyncMock(return_value={"data": data})
-        return client
-
-    async def test_returns_lifetime_from_response(self):
-        client = self._client({"accessToken": "acc", "refreshToken": "ref", "expiresIn": 7200})
-        assert await client._get_token("code") == ("acc", "ref", 7200)
-
-    async def test_default_lifetime_when_missing(self):
-        client = self._client({"accessToken": "acc", "refreshToken": "ref"})
-        assert await client._get_token("code") == ("acc", "ref", 3600)
-
-
-class TestCowayAuthClient:
-    async def test_refresh_token_error_falls_back_to_login(self):
-        client = CowayAuthClient(
-            "email@example.com",
-            "password",
-            session=_MockSession(),
-        )
-        client.refresh_token = "refresh-token"
-        client._response = AsyncMock(return_value={"error": "expired"})
-        client._do_login = AsyncMock()
-
-        await client._refresh_token()
-
-        client._do_login.assert_awaited_once()

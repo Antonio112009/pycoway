@@ -21,8 +21,8 @@ class AuthError(CowayError):
 class TokenRejected(AuthError):
     """Coway rejected the access token (expired or failed verification).
 
-    The client recovers from this on its own by logging in again and
-    retrying once, so callers normally never see it. It subclasses
+    The client recovers from this on its own by asking the token provider
+    for a new token and retrying once, so callers normally never see it. It subclasses
     ``AuthError`` for code that calls the low-level request helpers.
     ``token`` is the rejected access token when the request carried one.
     """
@@ -32,8 +32,32 @@ class TokenRejected(AuthError):
         self.token: str | None = None
 
 
-class PasswordExpired(CowayError):
-    """Coway API indicating password has expired."""
+class SessionExpired(AuthError):
+    """Coway no longer accepts the stored device-flow sign-in.
+
+    The refresh token has expired, was revoked, or was pushed out by a
+    newer sign-in. Only a new device-flow sign-in by the user fixes it.
+    """
+
+
+class DeviceFlowError(CowayError):
+    """The Coway ID device flow failed.
+
+    ``error`` is the OAuth error code from Coway ID when it sent one, for
+    example ``invalid_client`` for an unknown client id.
+    """
+
+    def __init__(self, message: str, *, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error = error
+
+
+class AuthorizationDenied(DeviceFlowError):
+    """The user declined the sign-in on the approval screen."""
+
+
+class AuthorizationExpired(DeviceFlowError):
+    """The sign-in code ran out before the user approved it."""
 
 
 class ServerMaintenance(CowayError):
