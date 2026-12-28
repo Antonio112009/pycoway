@@ -8,12 +8,19 @@
 
 `PyCoway` is a typed `asyncio` client for Coway AIRMEGA devices, covering cloud authentication, purifier status, and remote control through [Coway IoCare](https://iocare.com/).
 
+> **Update, December 2026.** Coway introduced a new sign-in for third-party
+> integrations and documented a device API for them. pycoway 5.0 supports
+> both: the Coway ID sign-in (OAuth 2.0 device flow) and the documented device
+> endpoints. Coway shuts down the old password login on **December 30, 2026,
+> 15:00 UTC**, and pycoway 4.x and older stop working with it. See
+> [Migrating from 4.x to 5.0](#migrating-from-4x-to-50).
+
 ## Features
 
 - Async API built on [aiohttp](https://docs.aiohttp.org/)
 - Typed dataclass models for purifier state
 - Device control: power, fan speed, light, timers, modes, button lock, and more
-- Air-quality readings: PM2.5, PM10, CO2, VOC, AQI
+- Air-quality readings: the purifier's own grade, and PM2.5, PM10 and CO2 on models that measure them
 - Filter health monitoring: pre-filter, MAX2, and odor filter with detailed supply info
 - Reads only the IoCare+ endpoints Coway documents for third-party integrations
 - Automatic token and session management
@@ -120,7 +127,8 @@ back the state after the change has reached the purifier.
 Version 5 removes the password login and reads device state only from the
 endpoints Coway documents for third-party integrations. Coway moved third-party integrations to
 the Coway ID device flow, so the client now only works with a token provider.
-Use `pycoway<5` for as long as you depend on the password login.
+The password login that `pycoway<5` uses shuts down on December 30, 2026,
+15:00 UTC.
 
 | 4.x | 5.0 |
 |---|---|
