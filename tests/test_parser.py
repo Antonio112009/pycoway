@@ -44,6 +44,29 @@ class TestBuildFilterDict:
         assert result["max2"]["filterRemain"] == 50
         assert result["odor-filter"]["filterRemain"] == 40
 
+    @pytest.mark.parametrize("name", ["Some other filter", None])
+    def test_only_filter_left_is_the_main_one(self, name):
+        """Issue 76 of ha-coway: the US AP-1512HHS uses a different name."""
+        filters = [
+            {"supplyNm": "Pre-Filter", "filterRemain": 0, "preFilterYn": "Y"},
+            {"supplyNm": name, "filterRemain": 59, "preFilterYn": "N"},
+        ]
+        result = build_filter_dict(filters)
+        assert result["max2"]["filterRemain"] == 59
+        assert result["pre-filter"]["filterRemain"] == 0
+
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            [{"supplyNm": "First"}, {"supplyNm": "Second"}],
+            [{"supplyNm": "Washable", "preFilterYn": "Y"}],
+            [{"supplyNm": "Charcoal Filter", "preFilterYn": "N"}],
+            [{"supplyNm": "Odor Filter", "preFilterYn": "N"}],
+        ],
+    )
+    def test_main_filter_is_not_guessed(self, filters):
+        assert "max2" not in build_filter_dict(filters)
+
 
 class TestBuildFilterInfoList:
     def test_builds_from_raw_supplies(self):
