@@ -24,6 +24,22 @@ def build_filter_dict(filter_info: list[dict[str, Any]]) -> dict[str, Any]:
             result["max2"] = dev_filter
         elif filter_name in ("deodor filter", "odor filter", "deodorization filter"):
             result["odor-filter"] = dev_filter
+
+    # Coway names the main filter differently on some models. Take it when it
+    # is the only filter left, so an unknown name does not hide its reading.
+    if "max2" not in result:
+        unnamed = [
+            row
+            for row in filter_info
+            if row not in result.values()
+            and row.get("preFilterYn") != "Y"
+            and not any(
+                word in str(row.get("supplyNm", "")).casefold()
+                for word in ("pre-filter", "odor", "charcoal", "carbon")
+            )
+        ]
+        if len(unnamed) == 1:
+            result["max2"] = unnamed[0]
     return result
 
 
